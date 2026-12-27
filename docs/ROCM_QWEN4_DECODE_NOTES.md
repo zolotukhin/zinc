@@ -697,7 +697,7 @@ replays what the slot's last passes left open before the inputs come. The other 
 work on rows, whichever slots they belong to.
 
 It needs 32 processors and every expert on the card. Smaller cards, 16 GB cards, whose
-experts take turns in a cache, and an attention layer's own launches keep the kernels
+experts take turns in a cache, and an attention layer's input projections keep the kernels
 above (`ZINC_QWEN4_RESIDENT=0` does so everywhere, and 8 for more than eight rows). In
 front of the expert cache these ones wait for the copies instead of starting early:
 one request on the RX 9070 XT got 267 tok/s with them and 299 without.
@@ -814,6 +814,79 @@ that ask one or two pieces ahead, blocks that hold back their loads until the
 launch before is nearly done, wave priorities that let the older block go first,
 and four designs of the expert down projection that were faster on their own. The
 36 us that remain above the memory's own time are spread over all the hand-overs.
+
+## A pass's attention in one launch (built)
+
+With the layers above, a pass behind a long prompt spent most of its idle time in the
+attention layers: 441 us for eight rows of one request behind 30,000 tokens, where a
+recurrent layer takes 235. The attention itself was the largest part, 99 us for
+`attention_split` and 14 for `attention_split_combine_gate`. Eight rows with 2,051 keys
+each are 134 million multiply-adds, which the card can do in about 6 us.
+
+`attention_split` has a block for every 16 keys of a row and K/V head, 2,064 blocks for
+those eight rows. Each one starts, loads its queries, then its keys, then their values, and
+writes 258 floats for each query head, which the second launch reads again. Nearly all of
+its time goes to waiting for these steps one after the other.
+
+`src/shaders/cuda/qwen4_attention_rows.cu` has two blocks for each row and K/V head, for
+all of its keys. They meet once:
+
+1. **Scores.** Each block takes every other split of 16 keys. A wave holds the queries of
+   all eight heads, a lane eight of the 256 columns, and the products come in fours of
+   keys. The sums over the lanes are a tree, so a lane keeps one head's sum of one key and
+   no result is computed twice. The block leaves each key's weight within its split, and
+   each split's greatest score and sum of weights, in memory.
+2. **Values.** Then each block adds up half of the columns over all keys. The combine step
+   adds the splits in four sums, over every fourth split, and four sums are what four SIMDs
+   can do at once. One wave on each takes one of them, with the weights in scalar registers
+   and the values of the next two splits on their way. The other twelve waves work out the
+   splits' shares, the last splits and the gates, which the last step needs.
+
+Three facts carry it. The waves of a block are spread over the four SIMDs of a processor in
+turn (0, 2, 1, 3), so waves 0 to 3 never share one. The second-level cache delivers about
+8.8 TB/s, thirteen times what the memory does, so rows of one request may each read the same
+keys. And a barrier has two halves: the four summing waves tell the others that they are
+done with the last step's memory as they start, and look for the answer after their first
+split.
+
+Every word is the one that the two launches write. `attention_split` cuts a key list at the
+same places whatever its length, which this kernel does only if the last piece is the only
+one that can be empty (`launch_sizes.listSplitsByKeys`). Rows with fewer than 256 keys keep
+`naive_attention`, a 32-bit cache keeps the two launches, and so does everything with
+`ZINC_QWEN4_ATTENTION_ROWS=0`; `N` there keeps passes of fewer than N rows on them.
+`tools/validate_rocm_qwen4_attention_rows.c` compares both ways on 200 random passes, 6.7
+million words, and times them on the R9700, with keys that no cache still has:
+
+| Rows | Requests | Behind 7,000 tokens | Behind 1,000 | Behind 300  |
+| ---- | -------- | ------------------- | ------------ | ----------- |
+| 1    | 1        | 31 -> 23 us         | 23 -> 13 us  | 18 -> 8 us  |
+| 4    | 1        | 81 -> 26 us         | 41 -> 13 us  | 20 -> 8 us  |
+| 8    | 1        | 120 -> 26 us        | 65 -> 16 us  | 32 -> 8 us  |
+| 8    | 8        | 135 -> 46 us        | 65 -> 16 us  | 33 -> 9 us  |
+| 16   | 8        | 259 -> 76 us        | 116 -> 24 us | 51 -> 11 us |
+
+(The first number is from an RX 9070 XT, whose blocks are the same: the R9700 ran that case
+first, with its clock still low.) In the engine an attention layer behind 30,000 tokens now
+takes 350 us, and 80 of what is left are the indexer's launches behind the projections. The
+partial sums of the two launches took 34 MB for eight rows and 68 for sixteen; they are now
+made only when a pass needs them.
+
+Tokens per second on the R9700, 400 tokens for one request and 300 for each of several,
+against the version before, every reply the same:
+
+| Requests | Behind | Greedy         | Change | Temperature 0.7 | Change |
+| -------- | ------ | -------------- | ------ | --------------- | ------ |
+| 1        | 100    | 233.7 -> 236.0 | +1%    | 247.0 -> 246.1  | 0%     |
+| 1        | 1,000  | 449.8 -> 463.5 | +3%    | 461.7 -> 481.6  | +4%    |
+| 1        | 4,000  | 291.2 -> 305.1 | +5%    | 297.1 -> 315.7  | +6%    |
+| 1        | 30,000 | 281.3 -> 290.3 | +3%    | 305.6 -> 316.0  | +3%    |
+| 2        | 6,000  | 395.1 -> 411.3 | +4%    |                 |        |
+| 2        | 30,000 | 388.5 -> 427.7 | +10%   |                 |        |
+| 4        | 6,000  | 529.7 -> 567.0 | +7%    |                 |        |
+| 8        | 1,000  | 702.2 -> 743.4 | +6%    |                 |        |
+| 8        | 6,000  | 619.1 -> 688.2 | +11%   |                 |        |
+
+Without drafts, one row a pass, it is 1%: 150.5 -> 151.7 tokens per second behind 4,000.
 
 ## Which experts stay on a 16 GB card (built)
 

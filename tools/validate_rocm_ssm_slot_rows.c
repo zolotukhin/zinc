@@ -335,7 +335,7 @@ static void check(int which, unsigned n_group, int kernel_f16, int ab_f16, unsig
 
 // The engine's module: kernels.cu and the files that only ROCm has.
 static char *module(void) {
-    static const char *const names[] = {"kernels", "inkling", "inkling_dspark", "qwen4_rows", "qwen4_wide_rows", "qwen4_many_rows", "qwen4_resident_rows", "qwen4_dflash"};
+    static const char *const names[] = {"kernels", "inkling", "inkling_dspark", "qwen4_rows", "qwen4_wide_rows", "qwen4_many_rows", "qwen4_resident_rows", "qwen4_attention_rows", "qwen4_dflash"};
     char *all = NULL;
     size_t n = 0;
     for (size_t i = 0; i < sizeof names / sizeof *names; i++) {

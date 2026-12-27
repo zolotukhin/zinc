@@ -38,6 +38,30 @@ pub fn attnSplits(keys: u32) u32 {
     return @min(attn_max_splits, (keys + attn_split_block_keys - 1) / attn_split_block_keys);
 }
 
+/// Whether a row that reads up to `max_keys` keys from a list, and at most `missing` fewer,
+/// gets the same words when it is split by the keys it has as when it is split like decode,
+/// attnSplits(max_keys) ways whatever it has. The combine adds the splits' values in whole
+/// groups of four, and those past the last group to the first of its four sums, so it is
+/// enough that only the last split may be empty and that no group ends with it.
+pub fn listSplitsByKeys(max_keys: u32, missing: u32) bool {
+    const splits = attnSplits(max_keys);
+    if (splits < 5 or splits % 4 == 0 or max_keys > attn_max_splits * attn_split_block_keys) return false;
+    return max_keys - missing >= (splits - 1) * attn_split_block_keys;
+}
+
+test "Qwen4's key lists may be split by the keys they have" {
+    // kpool 4, n_top 512: 2,048 to 2,051 keys in 129 splits, the last of 0 to 3.
+    try std.testing.expect(listSplitsByKeys(2051, 3));
+    // A selection of 16 blocks, as the tests of the indexer use: 64 to 67 keys, 5 splits.
+    try std.testing.expect(listSplitsByKeys(67, 3));
+    // The fourth split of a group may not be the empty one.
+    try std.testing.expect(!listSplitsByKeys(51, 3));
+    try std.testing.expect(!listSplitsByKeys(128 * 16, 3));
+    // Nor may two be empty, or a split hold more than 16 keys.
+    try std.testing.expect(!listSplitsByKeys(2051, 4));
+    try std.testing.expect(!listSplitsByKeys(4100, 3));
+}
+
 /// Qwen4 QSA selection, for a verify plan: the first position whose token
 /// selects key blocks, and the most keys a selecting token attends to.
 pub const VerifySparse = struct { first: u32, max_keys: u32 };

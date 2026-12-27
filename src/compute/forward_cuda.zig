@@ -1990,9 +1990,10 @@ const Q4Slots = struct {
     pass_rows: u32 = qwen4_cuda.rows_max,
     logits: CudaBuffer = .{ .handle = null, .size = 0 },
     argmax: CudaBuffer = .{ .handle = null, .size = 0 },
-    /// The rows' split-attention partials (`q4RowsAttention`): decode's
+    /// The rows' split-attention partials (`slotPartials`): decode's
     /// attn_split layout for each of pass_rows rows. Empty without split
-    /// attention.
+    /// attention, and until a pass needs them where it attends in one launch
+    /// (`attendsInOneLaunch`).
     attn_rows: CudaBuffer = .{ .handle = null, .size = 0 },
     /// Whether a request that decodes alone may draft (`slotMtpResume`): the
     /// MTP block is there, and a pass of several slots can keep the rows it
@@ -3005,6 +3006,12 @@ pub const ForwardCuda = struct {
     resident_most: u32 = 0,
     /// The launches of qwen4_resident16_down that a mixer followed (mod 2^32).
     resident_downs: u32 = 0,
+    /// Where the two blocks of a row's K/V head meet in qwen4_attention_rows.cu's launch
+    /// (attentionRowsDispatch), the number of the last one, and the fewest rows of a pass
+    /// that take it. 0 rows and no buffer where split attention keeps its two launches.
+    attention_parts: CudaBuffer = .{ .handle = null, .size = 0 },
+    attention_launches: u32 = 0,
+    attention_rows_min: u32 = 0,
     /// moe_router_topk's expert table for dmmv_q4k_experts_gu_grouped
     /// (moe_group_words u32); its word 1 is a counter, 0 between launches.
     moe_group_buf: CudaBuffer,
@@ -4436,7 +4443,10 @@ pub const ForwardCuda = struct {
         // It holds nothing if it fails.
         if (self.weightsFillCard()) try self.reserveHostScratch();
         init_guard.commit();
-        if (self.q4 != null) self.initHeadCopy();
+        if (self.q4 != null) {
+            self.initHeadCopy();
+            self.attentionRowsInit();
+        }
         if (self.q4) |*state| state.startPrefault(allocator, model);
         self.checkFusedAttention();
         self.checkGroupedV2();
@@ -4718,7 +4728,7 @@ pub const ForwardCuda = struct {
         buffer.freeBuffer(&self.attn_split);
         buffer.freeBuffer(&self.attn_split_rows);
         for (&self.batch_graph) |*bg| if (bg.*) |g| shim.cuda_graph_free(g);
-        inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf, &self.many_parts, &self.resident_parts, &self.moe_verify_act, &self.inv_freq, &self.sinks }) |b| {
+        inline for (.{ &self.hidden, &self.norm_buf, &self.qfull_buf, &self.q_buf, &self.k_buf, &self.v_buf, &self.gate_buf, &self.attn_out_buf, &self.ffn_norm_buf, &self.up_buf, &self.swiglu_buf, &self.router_buf, &self.down_buf, &self.logits_buf, &self.argmax_buf, &self.argmax_partial_buf, &self.tok_in_buf, &self.router_logits_buf, &self.router_out_buf, &self.gate_scalar_buf, &self.router_done_buf, &self.moe_group_buf, &self.chain_buf, &self.many_parts, &self.resident_parts, &self.attention_parts, &self.moe_verify_act, &self.inv_freq, &self.sinks }) |b| {
             buffer.freeBuffer(b);
         }
         for (self.router16) |*b| buffer.freeBuffer(b);
@@ -5911,7 +5921,7 @@ pub const ForwardCuda = struct {
                 s.logits = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * d.vocab * f4);
                 s.argmax = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * @sizeOf(u32));
                 // attn_split is sized once, at init.
-                if (self.attn_split.size != 0) s.attn_rows = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * self.attn_split.size);
+                if (self.attn_split.size != 0 and !self.attendsInOneLaunch()) s.attn_rows = try buffer.createBuffer(ctx, @as(usize, s.pass_rows) * self.attn_split.size);
             } else log.warn("Qwen4: this model or backend has no batched slot decode; slots decode one after another", .{});
         }
         if (q4.ple) |*p| {
@@ -5950,6 +5960,7 @@ pub const ForwardCuda = struct {
         self.n_slots = n;
         self.slot_ctx = slot_ctx;
         self.residentRowsInit();
+        self.attentionRowsInit();
         log.info("Qwen4: {d} request slots of {d} tokens, {s} KV cache, decoded {s}", .{ n, slot_ctx, @tagName(self.kv_format), if (s.batched) "together" else "one after another" });
         if (s.pool) |*pool| log.info("Qwen4: the slots share {d} MiB of device memory for {d} tokens; longer conversations take system memory as they grow", .{ pool.budget / (1024 * 1024), slotDeviceTokens() });
     }
@@ -10612,6 +10623,73 @@ pub const ForwardCuda = struct {
         self.resident_slots = slots;
     }
 
+    /// Decide whether passes attend with qwen4_attention_rows.cu's launch
+    /// (attentionRowsDispatch), and make its memory, or more of it for the wider passes of
+    /// request slots: for the 8-bit cache, where the model has the heads that it was written
+    /// for and split attention would run, whose words it writes.
+    /// ZINC_QWEN4_ATTENTION_ROWS=N keeps passes of fewer rows on those two launches, and 0
+    /// keeps all of them there.
+    fn attentionRowsInit(self: *ForwardCuda) void {
+        if (comptime !is_rocm or is_level_zero) return;
+        const d = self.d;
+        const state = if (self.q4) |*q| q else return;
+        if (self.kv_format != .q8 or self.attn_split.size == 0 or d.n_head != 16 or d.n_kv_head != 2 or d.head_dim != 256) return;
+        if (state.qsa) |*qsa| if (!launch_sizes.listSplitsByKeys(qsa.maxKeys(), qsa.kpool - 1)) return;
+        const least = envU32("ZINC_QWEN4_ATTENTION_ROWS", 1);
+        if (least == 0) return;
+        const rows = @max(verify_attn_max_rows, if (self.q4_slots) |s| s.pass_rows else 0);
+        const bytes = @as(usize, rows) * d.n_kv_head * qwen4_cuda.attention_parts_bytes;
+        if (self.attention_parts.size < bytes) {
+            var parts = buffer.createBuffer(self.ctx, bytes) catch |err| {
+                log.warn("Qwen4: no memory for the attention of a pass in one launch ({s}); it takes two", .{@errorName(err)});
+                return;
+            };
+            zeroBuffer(self.allocator, self.ctx, &parts, @intCast(bytes / @sizeOf(f32))) catch return buffer.freeBuffer(&parts); // no launch's number
+            buffer.freeBuffer(&self.attention_parts);
+            self.attention_parts = parts;
+        }
+        self.attention_rows_min = least;
+    }
+
+    /// Whether the rows of any pass attend in that one launch, so that the partials of split
+    /// attention's two take no memory until one of them runs after all.
+    fn attendsInOneLaunch(self: *const ForwardCuda) bool {
+        return self.attention_rows_min == 1 and self.use_combine_gate and self.use_slot_attn_gate;
+    }
+
+    /// The partials of split attention's two launches for the rows of a slot pass, made now
+    /// if that has not happened yet; null, and the rows attend one by one, without memory.
+    fn slotPartials(self: *ForwardCuda, s: *Q4Slots) ?*const CudaBuffer {
+        if (s.attn_rows.size == 0) s.attn_rows = buffer.createBuffer(self.ctx, @as(usize, s.pass_rows) * self.attn_split.size) catch return null;
+        return &s.attn_rows;
+    }
+
+    /// Attention for the rows in `t` of a Qwen4 pass of `T`, in one launch: the words that
+    /// split attention and its gated combine write in two (qwen4_attention_rows.cu). Row
+    /// t.row[i] of `q`, `gate` and `out` reads the cache of slot t.slot[i], up to its own key
+    /// at t.pos[i], or, where t.shift[i] is 1, the keys in its list. False, with nothing
+    /// launched, where those two launches should run.
+    fn attentionRowsDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, T: u32, q: *const CudaBuffer, k: *const CudaBuffer, v: *const CudaBuffer, kv_stride: u32, t: *const qwen4_cuda.SlotRows, gate: ?*const CudaBuffer, out: *const CudaBuffer) bool {
+        const g = gate orelse return false;
+        if (self.attention_rows_min == 0 or T < self.attention_rows_min or self.capturing) return false;
+        const d = self.d;
+        const state = &self.q4.?;
+        if (@as(usize, t.n) * d.n_kv_head * qwen4_cuda.attention_parts_bytes > self.attention_parts.size) return false;
+        for (t.pos[0..t.n], t.shift[0..t.n]) |pos, listed| if (listed == 0 and pos >= qwen4_cuda.attention_keys_max) return false;
+        self.attention_launches +%= 1;
+        if (self.attention_launches == 0) self.attention_launches = 1;
+        const push = qwen4_cuda.AttentionRowsPush{
+            .sink_offset = L * d.n_head,
+            .list_stride = if (state.qsa) |*qsa| qsa.listStride() else 0,
+            .kv_stride = kv_stride,
+            .launch = self.attention_launches,
+            .t = t.*,
+        };
+        const list = if (state.qsa) |*qsa| &qsa.list else &self.sinks; // no row reads one without an indexer
+        cmd.dispatch(&state.pipes.attention_rows, .{ qwen4_cuda.attention_blocks * t.n, 1, 1 }, .{ qwen4_cuda.attention_threads, 1, 1 }, &.{ q, k, v, list, &self.sinks, g, out, &self.attention_parts, &self.chain_buf }, &push, @sizeOf(qwen4_cuda.AttentionRowsPush), 0);
+        return true;
+    }
+
     /// Launch residentRows' kernel of `pipes` for `T` rows, whose blocks count
     /// themselves done once they have written `out`.
     fn residentDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, pipes: anytype, T: u32, threads: u32, bufs: []const *const CudaBuffer, push: *const anyopaque, push_size: usize, early: bool, out: *const CudaBuffer) void {
@@ -13968,7 +14046,7 @@ pub const ForwardCuda = struct {
         const qsa = if (st.qsa) |*q| q else return 0;
         const rows = self.q4_rows;
         const B: u32 = @intCast(rows.len);
-        if (!self.use_qsa_rows or self.capturing or s.attn_rows.size == 0 or B > s.pass_rows or !st.qsaRowsFit(B)) return 0;
+        if (!self.use_qsa_rows or self.capturing or self.attn_split.size == 0 or B > s.pass_rows or !st.qsaRowsFit(B)) return 0;
         var t: qwen4_cuda.SlotRows = .{};
         var seen: u32 = 0;
         for (rows, 0..) |row, r| {
@@ -13996,7 +14074,11 @@ pub const ForwardCuda = struct {
             v.swapDecodeScratch(self);
         }
         st.qsaRowsDispatch(self, cmd, L, &b.norm, B, &t, &s.qsa_raw[L], &s.qsa_pooled[L], s.raw_stride * qsa.dim, s.stride / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
+        var listed = t;
+        @memset(listed.shift[0..listed.n], 1);
+        if (self.attentionRowsDispatch(cmd, L, B, &b.q, &s.kv_k[L], &s.kv_v[L], @intCast(kv_stride), &listed, gate, &b.attn_out)) return taken;
         // Decode's split over a key list: maxKeys keys, whatever the row.
+        const partials = self.slotPartials(s) orelse return 0;
         const keys = qsa.maxKeys();
         const splits = attnSplits(keys);
         const sp = AttnSplitRowsPush{
@@ -14004,11 +14086,11 @@ pub const ForwardCuda = struct {
             .kv_stride = @intCast(kv_stride),
             .t = t,
         };
-        cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+        cmd.dispatch(&self.pipes.attention_split_list_rows, .{ d.n_kv_head, splits, t.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &qsa.list, partials }, &sp, @sizeOf(AttnSplitRowsPush), 0);
         if (gate) |g| {
-            cmd.dispatch(&self.pipes.attention_split_combine_rows_gate, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, g, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_combine_rows_gate, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ partials, &self.sinks, g, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
         } else {
-            cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_combine_rows, .{ d.n_head, t.n, 1 }, .{ 256, 1, 1 }, &.{ partials, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
         }
         return taken;
     }
@@ -14031,7 +14113,7 @@ pub const ForwardCuda = struct {
         const st = &self.q4.?;
         const rows = self.q4_rows;
         const B: u32 = @intCast(rows.len);
-        if (!self.use_dense_rows or self.capturing or s.attn_rows.size == 0 or self.attn_split.size == 0 or B > s.pass_rows) return 0;
+        if (!self.use_dense_rows or self.capturing or self.attn_split.size == 0 or B > s.pass_rows) return 0;
         const indexed = st.qsaIndexes(L);
         if (indexed and !st.qsaRowsFit(B)) return 0;
         var all: qwen4_cuda.SlotRows = .{};
@@ -14061,19 +14143,20 @@ pub const ForwardCuda = struct {
             const qsa = &st.qsa.?;
             st.qsaRowsKeysDispatch(self, cmd, L, &b.norm, B, &all, &s.qsa_raw[L], &s.qsa_pooled[L], s.raw_stride * qsa.dim, s.stride / qsa.kpool * qsa.dim, &self.inv_freq, d.rope_dim);
         }
-        if (split.n != 0) {
+        if (split.n != 0 and !self.attentionRowsDispatch(cmd, L, B, &b.q, &s.kv_k[L], &s.kv_v[L], @intCast(kv_stride), &split, gate, &b.attn_out)) {
             // Each entry's own split (zinc_attention_split_row's row path with
             // decode's split size and cap); `splits` is the partials' stride.
+            const partials = self.slotPartials(s) orelse return 0;
             const sp = AttnSplitRowsPush{
                 .a = .{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = 0, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride, .row_block_keys = attn_split_block_keys, .row_max_splits = attn_max_splits },
                 .kv_stride = @intCast(kv_stride),
                 .t = split,
             };
-            cmd.dispatch(&self.pipes.attention_split_dense_rows, .{ d.n_kv_head, stride, split.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], &s.attn_rows }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+            cmd.dispatch(&self.pipes.attention_split_dense_rows, .{ d.n_kv_head, stride, split.n }, .{ 256, 1, 1 }, &.{ &b.q, &s.kv_k[L], &s.kv_v[L], partials }, &sp, @sizeOf(AttnSplitRowsPush), 0);
             if (gate) |g| {
-                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows_gate, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, g, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows_gate, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ partials, &self.sinks, g, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
             } else {
-                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ &s.attn_rows, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
+                cmd.dispatch(&self.pipes.attention_split_combine_dense_rows, .{ d.n_head, split.n, 1 }, .{ 256, 1, 1 }, &.{ partials, &self.sinks, &b.attn_out }, &sp, @sizeOf(AttnSplitRowsPush), 0);
             }
         }
         if (naive.n != 0) {
@@ -14114,6 +14197,11 @@ pub const ForwardCuda = struct {
         // Beyond that, online softmax keeps shared memory independent of ctx.
         const split_keys: u32 = if (qsa) self.q4.?.qsa.?.maxKeys() else seq_len;
         if (self.attn_split.size != 0 and !self.capturing and (qsa or split_keys >= attn_split_min_keys)) {
+            if (self.attention_rows_min == 1) {
+                var t: qwen4_cuda.SlotRows = .{};
+                t.add(0, 0, pos, @intFromBool(qsa));
+                if (self.attentionRowsDispatch(cmd, L, 1, &self.q_buf, &self.kv_k[L], &self.kv_v[L], 0, &t, gate, &self.attn_out_buf)) return true;
+            }
             const splits = attnSplits(split_keys);
             const sp = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = ceilDiv(split_keys, splits), .splits = splits };
             if (qsa) {
@@ -15471,7 +15559,7 @@ pub const ForwardCuda = struct {
                 break :blk null;
             };
         }
-        if (self.attn_split.size > 0 and self.attn_split_rows.size == 0) {
+        if (self.attn_split.size > 0 and self.attn_split_rows.size == 0 and !self.attendsInOneLaunch()) {
             const bytes = @as(usize, verify_attn_max_rows) * self.attn_split.size;
             // Each launch that writes them is followed by the one that reads
             // them, so the passes of request slots and those of one sequence
@@ -15786,14 +15874,18 @@ pub const ForwardCuda = struct {
         const naive = plan.naive;
         const dense = plan.dense;
         const stride = plan.stride;
-        if (dense > naive or (sel != null and dense < T)) {
-            if (self.attn_split_rows.size == 0)
-                self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);
-        }
         if (naive > 0) {
             const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
             self.verifyNaiveRows(cmd, L, b, attn, naive, (base + naive) * 4, gate);
         }
+        if (naive == T) return true;
+        if (self.attention_rows_min != 0) {
+            var t: qwen4_cuda.SlotRows = .{};
+            for (naive..T) |r| t.add(@intCast(r), 0, base + @as(u32, @intCast(r)), @intFromBool(r >= dense));
+            if (self.attentionRowsDispatch(cmd, L, T, &b.q, &self.kv_k[L], &self.kv_v[L], 0, &t, gate, &b.attn_out)) return true;
+        }
+        if (self.attn_split_rows.size == 0)
+            self.attn_split_rows = try buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size);
         const base_push = AttnSplitPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = base + 1, .attn_scale_bits = 0, .sink_offset = L * d.n_head, .chunk = 0, .splits = stride };
         if (dense > naive) {
             var sp = base_push;
