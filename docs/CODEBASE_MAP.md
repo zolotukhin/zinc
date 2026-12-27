@@ -51,6 +51,11 @@ src/
 │   ├── runtime.zig              # Backend runtime dispatch
 │   ├── memory_usage.zig         # Device memory figures reported by the native server
 │   └── session_reuse_policy.zig # Automatic chat session reuse policy
+├── image/
+│   ├── picture.zig              # Tells PNG from JPEG and holds the decoded pixels
+│   ├── png.zig                  # PNG decoder
+│   ├── jpeg.zig                 # JPEG decoder, baseline and progressive
+│   └── resize.zig               # Lanczos resize to what the model reads
 ├── vulkan/
 │   ├── instance.zig             # Vulkan instance and device init
 │   ├── pipeline.zig             # Compute pipeline and shader loading
