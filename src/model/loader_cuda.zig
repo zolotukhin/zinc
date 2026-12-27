@@ -204,6 +204,7 @@ pub const Model = struct {
         var uploaded_count: usize = 0;
         var arena_offset: usize = 0;
         var host_expert_bytes: u64 = 0;
+        var pages = FilePages{ .data = mmap_data, .fd = file.handle };
         for (gf.tensors.items) |info| {
             const src_off: usize = @intCast(try std.math.add(u64, gf.tensor_data_offset, info.offset));
             const sz: usize = @intCast(info.sizeBytes());
@@ -213,6 +214,8 @@ pub const Model = struct {
             const fitq_replaced = fitq_path != null and routedExpertLayer(info.name, config.n_layers) != null;
             const host_embedding = placement.inputEmbeddingOnHost(info.name) or tensorStaysOnHost(info.name) or fitq_replaced;
             const source = mmap_data.ptr + src_off;
+            // Prompts read the token table's rows in the mapping: it stays.
+            const give_back = !std.mem.eql(u8, info.name, "token_embd.weight") and pages.short(allocator, src_off, sz);
             const buf: cuda_buffer.CudaBuffer = if (fitq_replaced or (repacks and info.type_ == .q4_k))
                 .{ .handle = null, .size = 0 }
             else if (host_embedding) blk: {
@@ -236,6 +239,7 @@ pub const Model = struct {
                 arena_offset += sz;
                 break :blk view;
             } else try cuda_buffer.uploadMmap(ctx, source, sz);
+            if (give_back) pages.giveBack(src_off, sz);
 
             tensors.appendAssumeCapacity(.{ .info = info, .gpu_buffer = buf });
             const slot = &tensors.items[tensors.items.len - 1];
@@ -252,6 +256,7 @@ pub const Model = struct {
         log.info("Uploaded {d} tensors ({d} MB) to GPU", .{
             uploaded_count, uploaded_bytes / (1024 * 1024),
         });
+        if (pages.given_back > 0) log.info("System memory is short: {d} MiB of the file were not kept in it for the next load", .{pages.given_back >> 20});
 
         var view_names: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -822,6 +827,49 @@ test "a switch is off with 0, off, false or no" {
     for ([_][]const u8{ "0", "off", "OFF", "False", "no" }) |value| try std.testing.expect(saysOff(value));
     for ([_][]const u8{ "", "1", "on", "true", "/models/dflash.gguf" }) |value| try std.testing.expect(!saysOff(value));
 }
+
+/// Keeps a load from filling system memory with the model's file on its way to
+/// an Intel card. When memory runs out the kernel takes pages back, and its xe
+/// driver then moves host buffers of running queues; a queue that does not stop
+/// in time for that is reset, and the device is lost. Two loads of files larger
+/// than the free memory ended so on an Arc Pro B70 (31 GiB of memory, Linux
+/// 7.3.8). So on Level Zero a tensor that would be read from disk into the last
+/// `spare` bytes of free memory gives its pages back once it is on the card.
+/// What was in memory before, or fits, stays for the next load.
+const FilePages = struct {
+    data: []align(std.heap.page_size_min) const u8,
+    fd: std.posix.fd_t,
+    given_back: u64 = 0,
+
+    const spare: u64 = 2 << 30;
+
+    /// Asked before the upload of the `len` bytes at `start` of the file:
+    /// whether to call giveBack after it.
+    fn short(self: *const FilePages, allocator: std.mem.Allocator, start: usize, len: usize) bool {
+        if (comptime !is_level_zero) return false;
+        const page = std.heap.pageSize();
+        const from = std.mem.alignBackward(usize, start, page);
+        const in_memory = allocator.alloc(u8, (start + len - from + page - 1) / page) catch return false;
+        defer allocator.free(in_memory);
+        std.posix.mincore(@alignCast(@constCast(self.data.ptr + from)), start + len - from, in_memory.ptr) catch return false;
+        var on_disk: u64 = 0;
+        for (in_memory) |state| on_disk += if (state & 1 == 0) page else 0;
+        if (on_disk == 0) return false;
+        return (host_memory.unused() orelse return false) < on_disk + spare;
+    }
+
+    fn giveBack(self: *FilePages, start: usize, len: usize) void {
+        if (comptime !is_level_zero) return;
+        const page = std.heap.pageSize();
+        const from = std.mem.alignForward(usize, start, page);
+        const to = std.mem.alignBackward(usize, start + len, page);
+        if (from >= to) return;
+        // The page cache keeps pages that a process maps, so unmap them first.
+        std.posix.madvise(@alignCast(@constCast(self.data.ptr + from)), to - from, std.posix.MADV.DONTNEED) catch return;
+        _ = std.os.linux.fadvise(self.fd, @intCast(from), @intCast(to - from), std.os.linux.POSIX_FADV.DONTNEED);
+        self.given_back += to - from;
+    }
+};
 
 /// Whether host memory can hold `bytes` for good and leave the rest of the
 /// model's file, and the system, room.
@@ -1502,18 +1550,19 @@ fn tensorStaysOnHost(name: []const u8) bool {
     return std.mem.eql(u8, name, "per_layer_token_embd.weight");
 }
 
-/// The Level Zero bring-up runs forward_cuda.zig's Qwen/Llama forward only.
-/// Gemma and Muse Glimmer take forward_cuda_gemma.zig, and Qwen4 and Inkling
-/// are ROCm-only; none of their kernel choices is ported to Intel yet, so
-/// refuse them here instead of dispatching kernels the Intel module lacks.
+/// The Level Zero bring-up runs forward_cuda.zig's Qwen 3.5-3.8 forward only.
+/// Gemma and Muse Glimmer take forwards of their own, Qwen4 and Inkling are
+/// ROCm-only, and no native forward has the others (plain Qwen3, GPT-OSS).
+/// Refused here, a file is neither uploaded first nor called ready by
+/// `zinc --check`.
 fn requireLevelZeroArchitecture(config: ModelConfig) !void {
     if (!is_level_zero) return;
     switch (config.architecture) {
-        .gemma, .muse_glimmer, .qwen4, .inkling2_loop => {
-            log.err("The Level Zero backend does not run {s} models yet; use the Vulkan build on Intel", .{@tagName(config.architecture)});
+        .qwen35, .qwen2_moe => {},
+        else => {
+            log.err("The Level Zero backend runs Qwen 3.5 to 3.8 only so far, and this file is {s}; use the Vulkan build on Intel", .{@tagName(config.architecture)});
             return error.UnsupportedArchitecture;
         },
-        else => {},
     }
 }
 

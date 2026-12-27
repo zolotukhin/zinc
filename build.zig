@@ -202,6 +202,15 @@ fn configureLevelZeroModule(
     target: std.Build.ResolvedTarget,
     module: *std.Build.Module,
 ) void {
+    addLevelZeroShim(b, target, module);
+    module.linkSystemLibrary("ze_loader", .{});
+}
+
+fn addLevelZeroShim(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    module: *std.Build.Module,
+) void {
     addCudaBindings(b, target, module);
     // Intel Level Zero backend (bring-up) — Linux + Intel Arc. Like ROCm, it
     // reuses the CUDA-side orchestration through its C ABI; this shim
@@ -215,7 +224,67 @@ fn configureLevelZeroModule(
     });
     module.addIncludePath(b.path("src/cuda"));
     module.addIncludePath(b.path("third_party/level-zero/include"));
-    module.linkSystemLibrary("ze_loader", .{});
+}
+
+fn levelZeroKernelTool(b: *std.Build) *std.Build.Step.Compile {
+    return b.addExecutable(.{
+        .name = "zinc-level-zero-kernels",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/level_zero_kernels.zig"),
+            .target = b.graph.host,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+}
+
+// ZINC_ROCM selects the kernels' HIP branches; ZINC_INTEL swaps in
+// zinc_intel_hip.h and leaves out what Intel cannot run (see kernels.cu). The
+// HIP sources ask for unrolls the spirv64 target declines and carry
+// ROCm-reviewed shift expressions; neither warning is actionable here.
+const level_zero_kernel_flags = [_][]const u8{
+    "-x",               "hip",                       "--offload=spirv64",
+    "-nogpulib",        "-nogpuinc",                 "--cuda-device-only",
+    "-std=c++17",       "-DZINC_ROCM=1",             "-DZINC_INTEL=1",
+    "-O3",              "-Wno-unknown-attributes",   "-fno-hip-fp32-correctly-rounded-divide-sqrt",
+    "-Wno-pass-failed", "-Wno-shift-op-parentheses",
+};
+
+/// What can be checked of the Level Zero build without LLVM's tools, Intel's
+/// runtime or a GPU: the kernels pass the clang inside Zig with the flags they
+/// are built with, and the program links with the shim, so a function of the
+/// shared C ABI that the shim lacks is an error here. An empty library with
+/// the loader's names stands in for libze_loader.
+fn addLevelZeroChecks(b: *std.Build, target: std.Build.ResolvedTarget, options: *std.Build.Step.Options, check_step: *std.Build.Step) void {
+    const kernels = std.Build.Step.Run.create(b, "check kernels.cu for Level Zero");
+    kernels.addArgs(&.{ b.graph.zig_exe, "clang" });
+    kernels.addArgs(&level_zero_kernel_flags);
+    kernels.addArg("-fsyntax-only");
+    kernels.addFileArg(b.path("src/shaders/cuda/kernels.cu"));
+    kernels.addFileInput(b.path("src/shaders/cuda/zinc_intel_hip.h"));
+    kernels.expectExitCode(0);
+    check_step.dependOn(&kernels.step);
+
+    const names = b.addRunArtifact(levelZeroKernelTool(b));
+    names.addArg("loader-stub");
+    names.addFileArg(b.path("src/level_zero/level_zero_shim.c"));
+    const loader = b.addLibrary(.{
+        .name = "ze_loader",
+        .linkage = .dynamic,
+        .root_module = b.createModule(.{ .target = target, .optimize = .Debug }),
+    });
+    loader.root_module.addCSourceFile(.{ .file = names.addOutputFileArg("ze_loader.c") });
+    const linked = createModule(b, .{
+        .root_source_file = b.path("src/main.zig"),
+        .target = target,
+        .optimize = .Debug,
+        .link_libc = true,
+    });
+    linked.addOptions("build_options", options);
+    addLevelZeroShim(b, target, linked);
+    linked.linkLibrary(loader);
+    const exe = addExecutable(b, .{ .name = "zinc-level_zero-link-check", .root_module = linked });
+    _ = exe.getEmittedBin(); // without a reader of the file nothing is linked
+    check_step.dependOn(&exe.step);
 }
 
 /// Compile kernels.cu for Level Zero: clang's HIP front end emits LLVM IR for
@@ -237,30 +306,13 @@ fn addLevelZeroKernels(b: *std.Build, device: []const u8) []const []const u8 {
     const spirv_val = tool.find(b, "level-zero-spirv-val", "spirv-val", "SPIRV-Tools spirv-val");
     const ocloc = tool.find(b, "level-zero-ocloc", "ocloc", "Intel ocloc (intel-compute-runtime)");
 
-    const helper = b.addExecutable(.{
-        .name = "zinc-level-zero-kernels",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("tools/level_zero_kernels.zig"),
-            .target = b.graph.host,
-            .optimize = .ReleaseSafe,
-        }),
-    });
+    const helper = levelZeroKernelTool(b);
     const source = b.path("src/shaders/cuda/kernels.cu");
 
-    // ZINC_ROCM selects the kernels' HIP branches; ZINC_INTEL swaps in
-    // zinc_intel_hip.h and leaves out what Intel cannot run (see kernels.cu).
     const front = std.Build.Step.Run.create(b, "compile kernels.cu to LLVM IR (spirv64)");
     front.addFileArg(clang);
-    front.addArgs(&.{
-        "-x",         "hip",                     "--offload=spirv64",
-        "-nogpulib",  "-nogpuinc",               "--cuda-device-only",
-        "-std=c++17", "-DZINC_ROCM=1",           "-DZINC_INTEL=1",
-        "-O3",        "-Wno-unknown-attributes", "-fno-hip-fp32-correctly-rounded-divide-sqrt",
-        "-S",         "-emit-llvm",
-    });
-    // The HIP sources ask for unrolls the spirv64 target declines and carry
-    // ROCm-reviewed shift expressions; neither warning is actionable here.
-    front.addArgs(&.{ "-Wno-pass-failed", "-Wno-shift-op-parentheses" });
+    front.addArgs(&level_zero_kernel_flags);
+    front.addArgs(&.{ "-S", "-emit-llvm" });
     front.addFileArg(source);
     front.addFileInput(b.path("src/shaders/cuda/zinc_intel_hip.h"));
     front.addArg("-o");
@@ -931,6 +983,7 @@ pub fn build(b: *std.Build) void {
                 const check = addExecutable(b, .{ .name = b.fmt("zinc-{s}-check-{d}", .{ native_backend, i }), .root_module = check_mod });
                 check_step.dependOn(&check.step);
             }
+            if (std.mem.eql(u8, native_backend, "level_zero")) addLevelZeroChecks(b, target, check_options, check_step);
         }
     }
 

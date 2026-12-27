@@ -14,19 +14,27 @@ const host_io = @import("host_io");
 pub fn available() ?u64 {
     var text: [4096]u8 = undefined;
     const files = std.Io.Dir.cwd();
-    const bytes = systemAvailable(files.readFile(host_io.io, "/proc/meminfo", &text) catch return null) orelse return null;
+    const bytes = systemMemory(files.readFile(host_io.io, "/proc/meminfo", &text) catch return null, "MemAvailable:") orelse return null;
     const group = controlGroup(files.readFile(host_io.io, "/proc/self/cgroup", &text) catch return bytes) orelse return bytes;
     const groups = std.Io.Dir.openDirAbsolute(host_io.io, "/sys/fs/cgroup", .{}) catch return bytes;
     defer groups.close(host_io.io);
     return leftInGroups(groups, group, bytes);
 }
 
-/// The MemAvailable line of /proc/meminfo in bytes.
-fn systemAvailable(meminfo: []const u8) ?u64 {
+/// Bytes nothing uses, not even the page cache: what this machine can hand out
+/// before it has to take pages back from something. Null where /proc/meminfo
+/// does not say.
+pub fn unused() ?u64 {
+    var text: [4096]u8 = undefined;
+    return systemMemory(std.Io.Dir.cwd().readFile(host_io.io, "/proc/meminfo", &text) catch return null, "MemFree:");
+}
+
+/// The line of /proc/meminfo that starts with `name`, in bytes.
+fn systemMemory(meminfo: []const u8, name: []const u8) ?u64 {
     var lines = std.mem.tokenizeScalar(u8, meminfo, '\n');
     while (lines.next()) |line| {
-        if (!std.mem.startsWith(u8, line, "MemAvailable:")) continue;
-        var words = std.mem.tokenizeAny(u8, line["MemAvailable:".len..], " \t");
+        if (!std.mem.startsWith(u8, line, name)) continue;
+        var words = std.mem.tokenizeAny(u8, line[name.len..], " \t");
         const kib = std.fmt.parseUnsigned(u64, words.next() orelse return null, 10) catch return null;
         return std.math.mul(u64, kib, 1024) catch null;
     }
@@ -82,12 +90,13 @@ fn number(text: []const u8) ?u64 {
     return std.fmt.parseUnsigned(u64, std.mem.trim(u8, text, " \n"), 10) catch null;
 }
 
-test "MemAvailable is read from /proc/meminfo" {
+test "MemAvailable and MemFree are read from /proc/meminfo" {
     const text = "MemTotal:       95826700 kB\nMemFree:        35010220 kB\nMemAvailable:   85012344 kB\nBuffers:          301224 kB\n";
-    try std.testing.expectEqual(@as(?u64, 85012344 * 1024), systemAvailable(text));
-    try std.testing.expectEqual(@as(?u64, null), systemAvailable("MemTotal: 95826700 kB\n"));
-    try std.testing.expectEqual(@as(?u64, null), systemAvailable("MemAvailable: unknown\n"));
-    try std.testing.expectEqual(@as(?u64, null), systemAvailable(""));
+    try std.testing.expectEqual(@as(?u64, 85012344 * 1024), systemMemory(text, "MemAvailable:"));
+    try std.testing.expectEqual(@as(?u64, 35010220 * 1024), systemMemory(text, "MemFree:"));
+    try std.testing.expectEqual(@as(?u64, null), systemMemory("MemTotal: 95826700 kB\n", "MemAvailable:"));
+    try std.testing.expectEqual(@as(?u64, null), systemMemory("MemAvailable: unknown\n", "MemAvailable:"));
+    try std.testing.expectEqual(@as(?u64, null), systemMemory("", "MemAvailable:"));
 }
 
 test "a process's control group is the one of cgroup v2" {

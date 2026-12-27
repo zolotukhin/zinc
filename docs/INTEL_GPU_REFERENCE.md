@@ -70,10 +70,50 @@ Published Intel rates are on the [benchmark page](/zinc/benchmarks/#intel). The
 uses one measurement round and is not a headline campaign. Earlier benchmark
 rows below describe their own executables, settings and dates.
 
-Native Intel compute through Level Zero/SYCL is a subsequent milestone, described
-in the [Intel work plan](INTEL_PERFORMANCE.md#native-intel-compute-after-the-vulkan-milestone).
-The Vulkan qualification does not qualify a native Intel backend or another
-Intel board.
+The Vulkan qualification does not qualify another Intel board, or the native
+backend below. Its longer plan is the
+[Intel work plan](INTEL_PERFORMANCE.md#native-intel-compute-after-the-vulkan-milestone).
+
+### Native backend on Level Zero
+
+`-Dbackend=level_zero` builds ZINC on Intel's own compute stack: the Level Zero
+loader and Intel's compute runtime with its compiler. It runs the same kernels
+as the ROCm backend, compiled for the card. It builds from source only; the
+release archives give Intel cards the Vulkan build. 0.5.0, 0.5.1 and 0.6.0 do
+not compile it, so use a later commit:
+
+```bash
+# clang, opt and llc of LLVM 20 or later, spirv-val and ocloc on PATH
+./scripts/zig.sh build -Dbackend=level_zero -Doptimize=ReleaseFast
+```
+
+It runs Qwen 3.5 to 3.8, dense and mixture-of-experts, and refuses other models
+before it loads them. On an Arc Pro B70 (32 GB, December 26, 2026), tokens per
+second after a prompt of 56 and of 3,904 tokens, and the time to the first token
+of the longer one:
+
+| Model            | Decode, Level Zero | Decode, Vulkan | First token, Level Zero | First token, Vulkan |
+| ---------------- | ------------------ | -------------- | ----------------------- | ------------------- |
+| Qwen 3.5 9B      | 74.9 / 70.5        | 68.2 / 62.5    | 11.4 s                  | 5.1 s               |
+| Qwen 3.6 27B     | 25.3 / 24.1        | 22.8 / 21.3    | 44.0 s                  | 16.5 s              |
+| Qwen 3.8 27B     | 25.2 / 24.1        | 22.7 / 21.1    | 44.0 s                  | 16.2 s              |
+| Qwen 3.6 35B-A3B | 90.7 / 84.7        | 80.4 / 70.8    | 12.0 s                  | 43.6 s              |
+
+With `ZINC_MTP=1` Qwen 3.8 27B drafts and decodes at 41.4 and 35.8 tokens per
+second. Prompts of the dense models are slower than with the Vulkan build,
+because no kernel uses the matrix units (XMX) yet.
+
+What is missing, and what to know:
+
+- Requests decode greedily. `temperature`, `stop` and the chat page are not there.
+- Prompt reuse between turns is off by default (`ZINC_PROMPT_CACHE=1`), and so is
+  drafting. The context is 2,048 tokens unless `-c` says otherwise; a `-c` that
+  does not fit the card is refused with the largest one that does.
+- The GPU driver reset the queue three times in a day of tests, twice while a
+  model larger than the free system memory was loading and once when the card was
+  full. ZINC now avoids both, says what happened when it is reset, and ends.
+- Only the B70 has been tested. Another Arc card compiles the kernels from SPIR-V
+  at its first start, which takes about a minute.
 
 ### Earlier bring-up failures
 

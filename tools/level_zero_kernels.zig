@@ -14,6 +14,10 @@
 //!       Writes the 64-bit FNV-1a hash of the kernel source, in hex. The
 //!       Level Zero shim refuses kernels built from a different source than
 //!       the one compiled into the executable.
+//!
+//!   level_zero_kernels loader-stub <level_zero_shim.c> <out.c>
+//!       Writes an empty function for each one the shim calls in Intel's
+//!       loader, for the library check-level_zero links with instead.
 const std = @import("std");
 
 pub fn main(init: std.process.Init) !void {
@@ -25,13 +29,15 @@ pub fn main(init: std.process.Init) !void {
         try fixIr(arena, in)
     else if (std.mem.eql(u8, args[1], "hash"))
         try std.fmt.allocPrint(arena, "{x:0>16}\n", .{fnv1a64(in)})
+    else if (std.mem.eql(u8, args[1], "loader-stub"))
+        try loaderStub(arena, in)
     else
         return usage();
     try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = args[3], .data = out });
 }
 
 fn usage() error{InvalidArguments} {
-    std.debug.print("usage: level_zero_kernels fix-ir <in.ll> <out.ll> | hash <kernels.cu> <out>\n", .{});
+    std.debug.print("usage: level_zero_kernels fix-ir <in.ll> <out.ll> | hash <kernels.cu> <out> | loader-stub <shim.c> <out.c>\n", .{});
     return error.InvalidArguments;
 }
 
@@ -42,6 +48,33 @@ fn fnv1a64(bytes: []const u8) u64 {
         h *%= 0x100000001b3;
     }
     return h;
+}
+
+/// `void zeInit(void) {}` for each name of Level Zero's loader (ze.. and zes..)
+/// that `source` calls.
+fn loaderStub(arena: std.mem.Allocator, source: []const u8) ![]const u8 {
+    var names: std.StringArrayHashMapUnmanaged(void) = .empty;
+    var at: usize = 0;
+    while (std.mem.findPos(u8, source, at, "ze")) |start| {
+        at = start + 2;
+        if (start > 0 and isNameChar(source[start - 1])) continue;
+        var end = at;
+        while (end < source.len and isNameChar(source[end])) end += 1;
+        const name = source[start..end];
+        const verb = if (std.mem.startsWith(u8, name, "zes")) name[3..] else name[2..];
+        if (verb.len > 0 and std.ascii.isUpper(verb[0]) and end < source.len and source[end] == '(') try names.put(arena, name, {});
+        at = end;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    for (names.keys()) |name| try out.print(arena, "void {s}(void) {{}}\n", .{name});
+    return out.items;
+}
+
+test "the loader stub has each function the shim calls once" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "if (zeInit(0)) zesInit(0); zeInit(1); ze_result_t r = ze_ok(zeMemFree(c, p)); size_t n = realize(3); // zeMemFree does not wait";
+    try std.testing.expectEqualStrings("void zeInit(void) {}\nvoid zesInit(void) {}\nvoid zeMemFree(void) {}\n", try loaderStub(arena.allocator(), source));
 }
 
 fn isNameChar(c: u8) bool {

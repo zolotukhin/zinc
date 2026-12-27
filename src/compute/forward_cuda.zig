@@ -2636,9 +2636,10 @@ pub const ForwardCuda = struct {
     /// verify's row attention in its last launch (naive_attention_gate or the
     /// combine); ZINC_COMBINE_GATE=0 keeps the launch. Read once at init.
     use_combine_gate: bool = true,
-    /// Qwen4 decode's Q8_0 matvecs read each block as nine aligned dwords
-    /// (dmmv_q8_0_dw, the same output words); ZINC_Q8_DW=0 keeps the byte
-    /// loads of dmmv_q8_0_fast. Read once at init.
+    /// Decode's Q8_0 matvecs read each block as nine aligned dwords
+    /// (dmmv_q8_0_dw, the same output words): Qwen4's, and any model's on
+    /// Level Zero, where an Arc Pro B70 reads 357 GB/s so against 131.
+    /// ZINC_Q8_DW=0 keeps the byte loads of dmmv_q8_0_fast. Read once at init.
     use_q8_dw: bool = true,
     /// Qwen4 decode's Q4_K gate/up wave also reads a word at each end of
     /// the routed down slices, so the down kernel finds their address
@@ -4238,11 +4239,12 @@ pub const ForwardCuda = struct {
             // Long-context decode attention splits each head's keys across blocks.
             if (attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true))
                 self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
-        } else if ((self.long_q8 or (is_rocm and !is_level_zero)) and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true)) {
+        } else if ((self.long_q8 or is_rocm) and attnSplitShape(d) and envFlag("ZINC_ATTN_SPLIT", true)) {
             // A hybrid (never Qwen4) splits decode attention as Qwen4 does, on
             // ROCm in either cache: one workgroup per head would read every
             // key alone, 28 ms a token behind 8,671 of them on an RX 9070 XT
-            // where the split takes 12 (Qwen 3.5 9B).
+            // where the split takes 12 (Qwen 3.5 9B). On an Arc Pro B70 it is
+            // 63.5 ms a token against 16.4 behind 17,193 keys.
             self.attn_split = try init_guard.createBuffer(@as(usize, d.n_head) * attn_max_splits * (d.head_dim + 2) * f4);
         }
 
@@ -9852,13 +9854,14 @@ pub const ForwardCuda = struct {
                 self.deltaNetScan(&cmd, &self.pipes.ssm_delta_net_dpp, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col);
             } else if (regs_idx != null and d.d_state == 128 and d.head_v_dim == 128) {
                 cmd.dispatch(&self.pipes.ssm_delta_net_regs[regs_idx.?], .{ d.dt_rank, 4 * regs_lpc, 1 }, .{ 32, 1, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
-            } else if (is_rocm and dn_col.fast_reduce != 0 and d.d_state == 128 and d.head_v_dim == 128 and
+            } else if (is_rocm and !is_level_zero and dn_col.fast_reduce != 0 and d.d_state == 128 and d.head_v_dim == 128 and
                 envFlag("ZINC_SSM_COL_REGS", true))
             {
                 // The column scan's arithmetic in two lanes' registers per
                 // column: bit for bit col_warp with fast_reduce (see
                 // tools/validate_rocm_delta_scan.c). ZINC_SSM_COL_REGS=0 keeps
-                // the column warps.
+                // the column warps, as does Intel, whose shuffles make this
+                // form six times slower there (it is not in that module).
                 self.deltaNetScan(&cmd, &self.pipes.ssm_delta_net_col_regs, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col);
             } else {
                 cmd.dispatch(&self.pipes.ssm_delta_net_col_warp, .{ d.dt_rank, ceilDiv(d.head_v_dim, 4), 1 }, .{ 32, 4, 1 }, &.{ &b.conv_out, &b.alpha, &b.beta, &self.ssm_state[L], &b.delta_out }, &dn_col, @sizeOf(DeltaNetColWarpPush), 0);
@@ -13180,7 +13183,9 @@ pub const ForwardCuda = struct {
             }
             cmd.dispatch(&self.pipes.dmmv_q6k_q8_fast, .{ rows, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ lm_head, &self.batch.?.act_q8, &self.logits_buf }, &lm, @sizeOf(DmmvPush), 0);
         } else if (lm_idx < 4) {
-            cmd.dispatch(&self.pipes.dmmv_fast[lm_idx], .{ rows, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ lm_head, &self.norm_buf, &self.logits_buf }, &lm, @sizeOf(DmmvPush), 0);
+            const dw = is_level_zero and lm_type == .q8_0 and self.use_q8_dw and d.n_embd % 64 == 0;
+            const pipe = if (dw) &self.pipes.dmmv_q8_0_dw else &self.pipes.dmmv_fast[lm_idx];
+            cmd.dispatch(pipe, .{ rows, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ lm_head, &self.norm_buf, &self.logits_buf }, &lm, @sizeOf(DmmvPush), 0);
         } else {
             cmd.dispatch(&self.pipes.dmmv[lm_idx], .{ rows, 1, 1 }, .{ 256, 1, 1 }, &.{ lm_head, &self.norm_buf, &self.logits_buf }, &lm, @sizeOf(DmmvPush), 0);
         }
@@ -14585,7 +14590,7 @@ pub const ForwardCuda = struct {
         if (idx < 4) {
             // Weights start 256-byte aligned (loader_cuda's weight_alignment),
             // so Q8_0 rows are 4-byte aligned when K % 64 == 0 and the offset is.
-            const dw = idx == 3 and self.use_q8_dw and self.q4 != null and K % 64 == 0 and a_offset % 4 == 0;
+            const dw = idx == 3 and self.use_q8_dw and (self.q4 != null or is_level_zero) and K % 64 == 0 and a_offset % 4 == 0;
             const pipe = if (dw) &self.pipes.dmmv_q8_0_dw else &self.pipes.dmmv_fast[idx];
             cmd.dispatch(pipe, .{ M, 1, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
         } else {
