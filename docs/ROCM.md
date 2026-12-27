@@ -134,11 +134,11 @@ ZINC runs three models larger than the 16 GB RX 9070 XT on it, with one request
 slot. Leave the context at its default: each managed Q4_K_M checkpoint starts at
 a size tested on that card.
 
-| Model                    | Default context | What leaves the card                                               |
-| ------------------------ | --------------: | ------------------------------------------------------------------ |
-| `qwen4-35b-a3b-q4k-m`    |       1,048,576 | Routed experts, except those used last, and both vocabulary tables |
-| `muse-glimmer-30b-q4k-m` |         262,144 | Its input embeddings, and some weights while the text is long      |
-| `qwen38-27b-q4k-m`       |          11,264 | Input embeddings and the draft block                               |
+| Model                    | Default context | What leaves the card                                            |
+| ------------------------ | --------------: | --------------------------------------------------------------- |
+| `qwen4-35b-a3b-q4k-m`    |       1,048,576 | Routed experts, except those in use, and both vocabulary tables |
+| `muse-glimmer-30b-q4k-m` |         262,144 | Its input embeddings, and some weights while the text is long   |
+| `qwen38-27b-q4k-m`       |          11,264 | Input embeddings and the draft block                            |
 
 ```bash
 zinc model list
@@ -154,8 +154,8 @@ after a switch. Check it before configuring a client.
 ### Qwen4 on 16 GB
 
 This needs 0.6.0 or newer. All 10,240 routed experts sit in pinned
-system memory, and the card keeps the ones used last, about 6,400 of them after
-loading. An expert that is not on the card is copied over PCIe before its layer
+system memory, and the card keeps the ones used last or often, about 6,400 of them
+after loading. An expert that is not on the card is copied over PCIe before its layer
 runs, so replies are the same wherever the experts sit.
 
 - **System memory.** The experts and vocabulary tables pin 18 GiB. ZINC uses
@@ -179,8 +179,8 @@ runs, so replies are the same wherever the experts sit.
   262,144 tokens, or what `-c` says, [as on a larger card](#qwen4-35b-a3b). The
   conversations share GPU memory for 262,144 tokens and take it from the cached
   experts as they grow. Requests also evict each other's experts, so more of them
-  gain less than on a larger card: the mix above decodes at 250 tok/s one request at
-  a time, 298 two at a time, 291 with four and 238 with eight. In 0.6.0 the slots
+  gain less than on a larger card: the mix above decodes at 251 tok/s one request at
+  a time, 311 two at a time, 323 with four and 283 with eight. In 0.6.0 the slots
   took all of that memory at the start, and requests finished sooner one after
   another.
 - **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it
@@ -420,7 +420,7 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   instead of 0.6.0's 280, 347, 451 and 487. Every reply is the same with and
   without drafts, whichever requests come and go. The [decode
   notes](ROCM_QWEN4_DECODE_NOTES.md#block-drafts-for-several-requests) have more.
-  `ZINC_SLOT_PASS_ROWS=8` keeps passes at eight rows, as they are on 16 GB cards.
+  `ZINC_SLOT_PASS_ROWS=8` keeps passes at eight rows.
   `ZINC_SLOT_MTP_REQUESTS=N` drafts only while at most N requests decode, and
   `ZINC_SLOT_MTP=0` turns drafting off. A shared pass writes what its tokens
   change in each slot's recurrent state, 25 KB a layer, and stores the whole

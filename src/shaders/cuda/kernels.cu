@@ -11478,73 +11478,121 @@ extern "C" __global__ __launch_bounds__(256) void dmmv_q4k_experts_down_wave(
 
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
 // ---- Qwen4's expert cache (cards its experts do not fit) ----------------------
-// Host memory holds every routed expert and VRAM the ones used last. One
+// Host memory holds every routed expert and VRAM the ones used last or often. One
 // address range per tensor has both: expert i (layer * n_experts + id) in host
 // memory at place i, then `vram` VRAM slots from place `base` on. slot[i] is
 // the place to read expert i at, owner[s] the expert in VRAM slot s
-// (0xFFFFFFFF: none, it is lent out or empty) and stamp[s] the last token that
-// used it. A plan launch rewrites a layer's routed ids into places and lists
+// (0xFFFFFFFF: none, it is lent out or empty) and stamp[s] what that one is worth
+// (expert_worth); slot[base + i] keeps expert i's worth while it has no VRAM slot.
+// A plan launch rewrites a layer's routed ids into places and lists
 // what expert_cache_fetch copies into VRAM before the expert kernels run, which
 // take a place as they take an id: plan = {n, n x (VRAM slot, expert)}.
 // first, prev: this layer's and the previous layer's first expert.
 struct ExpertCachePush { unsigned first, prev, n_experts, n_used, T, tick, base, vram, tiles, grouped; };
 
-// Up to 64 routes (a decoded token, a few rows): each missing expert replaces
-// the least recently used one of any layer. With 1,024 slots or more every
-// route then has one, and with `grouped` the ids in moe_router_topk's expert
-// table of these routes, `group`, become VRAM slots: the grouped kernels'
-// 32-bit offsets reach those, not the whole pool. block = 256.
+// What an expert that was worth `worth` is worth once token `t` uses it. One use
+// makes it worth t. Every further one adds up to 160 tokens, fewer the longer ago
+// the others were, so experts that many tokens or texts share outlast one that a
+// single token needed. Against the last use alone that saves 9% of the copies for one
+// text, 24% for two at once, 31% for four and 33% for eight, in a replay of 55,906
+// recorded tokens on 6,200 slots; the exact decayed count (half-life 160) does no better.
+__device__ __forceinline__ unsigned expert_worth(unsigned worth, unsigned t) {
+    const unsigned later = worth > t ? worth : t, apart = worth > t ? worth - t : t - worth;
+    return later + (apart < 640u ? (640u - apart) >> 2 : 0u);
+}
+
+// Up to 128 routes (a decoded token, a few rows): each missing expert replaces
+// the one that is worth the least, of any layer. With 1,024 slots or more every
+// route then has one, and the ids in the router's expert table of these routes,
+// `group`, become VRAM slots: the grouped kernels' 32-bit offsets reach those,
+// not the whole pool. `grouped`: 0 for no table, 1 for moe_router_topk's, or the
+// word where the list of routes in qwen4_many_rows.cu's begins. A layer waits for
+// this block, so all that it can read is asked for before the first wait. At most
+// 16,384 slots. block = 256.
 extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* routing, unsigned* slot, unsigned* owner, unsigned* stamp,
                                                                     unsigned* plan, unsigned* group, ExpertCachePush pc) {
-    __shared__ unsigned id[64], at[64], claim[64], victim[64];
-    __shared__ unsigned long long oldest[256];
-    __shared__ unsigned misses, found;
-    const unsigned tid = threadIdx.x, P = pc.T * pc.n_used;
+    constexpr unsigned none = 0xFFFFFFFFu, ahead = 40u; // 40 x 256 slots: Qwen4's experts
+    __shared__ unsigned at[128], first_of[256], busy[2][256], victim[128], victim_worth[128], firsts[4], some[8];
+    __shared__ unsigned long long least[256];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5, P = pc.T * pc.n_used;
+    const bool routed = tid < P, listed = pc.grouped > 1u && routed;
     unsigned* const route = routing + (tid / pc.n_used) * 2u * pc.n_used + tid % pc.n_used;
-    if (tid == 0u) misses = found = 0u;
-    if (tid < P) {
-        const unsigned e = pc.first + *route, s = slot[e];
-        id[tid] = e;
-        at[tid] = s;
-        if (s >= pc.base) stamp[s - pc.base] = pc.tick;
+    unsigned* const away = slot + pc.base;
+    unsigned id = 0u, in_table = 0u, in_list = 0u, experts = 0u, worth[ahead];
+    if (routed) id = *route;
+#pragma unroll
+    for (unsigned k = 0; k < ahead; ++k) worth[k] = tid + 256u * k < pc.vram ? stamp[tid + 256u * k] : none;
+    if (pc.grouped != 0u && routed) {
+        experts = group[0];
+        in_table = group[4u + 4u * tid];
+    }
+    if (listed) in_list = group[pc.grouped + tid];
+    first_of[tid] = none;
+    busy[0][tid] = busy[1][tid] = 0u;
+    __syncthreads();
+    // Its first route brings a missing expert, and says what a present one is worth.
+    unsigned place = 0u, was = 0u;
+    if (routed) {
+        atomicMin(&first_of[id], tid);
+        place = slot[pc.first + id];
+        was = away[pc.first + id];
+        at[tid] = place;
+        if (place >= pc.base) {
+            const unsigned v = place - pc.base;
+            atomicOr(&busy[v >> 13][v & 255u], 1u << (v >> 8 & 31u));
+        }
     }
     __syncthreads();
-    // A missing expert's first route claims a slot for it.
-    bool first = tid < P && at[tid] < pc.base;
-    for (unsigned i = 0; first && i < tid; ++i) first = id[i] != id[tid];
-    if (tid < P) claim[tid] = first;
-    if (first) atomicAdd(&misses, 1u);
+    const bool first = routed && first_of[id] == tid, missing = first && place < pc.base;
+    if (first && !missing) stamp[place - pc.base] = expert_worth(stamp[place - pc.base], pc.tick);
+    // The slot worth the least of each thread's share, but none of this layer's in use.
+    unsigned long long mine = ~0ull;
+    const unsigned held[2] = {busy[0][tid], busy[1][tid]};
+#pragma unroll
+    for (unsigned k = 0; k < ahead; ++k) {
+        const unsigned s = tid + 256u * k;
+        const unsigned long long key = ((unsigned long long)worth[k] << 32) | s;
+        if (s < pc.vram && (held[k >> 5] >> (k & 31u) & 1u) == 0u && key < mine) mine = key;
+    }
+    for (unsigned k = ahead; tid + 256u * k < pc.vram; ++k) {
+        const unsigned s = tid + 256u * k;
+        const unsigned long long key = ((unsigned long long)stamp[s] << 32) | s;
+        if (((k < 32u ? held[0] : held[1]) >> (k & 31u) & 1u) == 0u && key < mine) mine = key;
+    }
+    least[tid] = mine;
+    const unsigned bring = zinc_ballot32(missing), give = zinc_ballot32(mine != ~0ull);
+    if (lane == 0u) {
+        some[wid] = give;
+        if (wid < 4u) firsts[wid] = bring;
+    }
     __syncthreads();
-    const unsigned m = misses;
+    const unsigned m = __popc(firsts[0]) + __popc(firsts[1]) + __popc(firsts[2]) + __popc(firsts[3]);
     if (m != 0u) {
-        // The least recently used slot of each thread's share, then the m
-        // oldest of those 256: nearly the m oldest of all. This layer's own
-        // experts stay.
-        unsigned long long best = ~0ull;
-        for (unsigned s = tid; s < pc.vram; s += 256u) {
-            const unsigned long long k = ((unsigned long long)stamp[s] << 32) | s;
-            if (k >= best) continue;
-            bool used = false;
-            for (unsigned i = 0; i < P; ++i) used |= at[i] == pc.base + s;
-            if (!used) best = k;
+        // Then the m least of those 256: nearly the m least of all.
+        unsigned rank = 0u;
+#pragma unroll 16
+        for (unsigned i = 0; i < 256u; ++i) rank += least[i] < mine;
+        if (mine != ~0ull && rank < m) {
+            victim[rank] = (unsigned)mine;
+            victim_worth[rank] = (unsigned)(mine >> 32);
         }
-        oldest[tid] = best;
-        if (best != ~0ull) atomicAdd(&found, 1u);
+        unsigned n = 0u;
+#pragma unroll
+        for (unsigned w = 0; w < 8u; ++w) n += __popc(some[w]);
+        n = min(m, n); // the rest are read where they are
         __syncthreads();
-        unsigned rank = 0;
-        for (unsigned i = 0; i < 256u; ++i) rank += oldest[i] < best;
-        if (best != ~0ull && rank < m) victim[rank] = (unsigned)best;
-        __syncthreads();
-        const unsigned n = min(m, found); // the rest are read where they are
-        if (first) {
-            unsigned r = 0;
-            for (unsigned i = 0; i < tid; ++i) r += claim[i];
+        if (missing) {
+            unsigned r = __popc(bring & ((1u << lane) - 1u));
+            for (unsigned w = 0; w < wid; ++w) r += __popc(firsts[w]);
             if (r < n) {
-                const unsigned v = victim[r], old = owner[v], e = id[tid];
-                if (old != 0xFFFFFFFFu) slot[old] = old;
+                const unsigned v = victim[r], old = owner[v], e = pc.first + id;
+                if (old != none) {
+                    slot[old] = old;
+                    away[old] = victim_worth[r];
+                }
                 slot[e] = pc.base + v;
                 owner[v] = e;
-                stamp[v] = pc.tick;
+                stamp[v] = expert_worth(was, pc.tick);
                 plan[1u + 2u * r] = v;
                 plan[2u + 2u * r] = e;
                 at[tid] = pc.base + v;
@@ -11552,16 +11600,13 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan(unsigned* ro
         }
         if (tid == 0u) plan[0] = n;
         __syncthreads();
-        // Another route to that expert follows it.
-        if (tid < P && at[tid] < pc.base)
-            for (unsigned i = 0; i < tid; ++i)
-                if (id[i] == id[tid] && claim[i]) at[tid] = at[i];
     } else if (tid == 0u) {
         plan[0] = 0u;
     }
-    if (tid < P) *route = at[tid];
-    // An expert's first route in the table is the one that claimed its slot.
-    if (pc.grouped != 0u && tid < P && tid < group[0]) group[4u + 4u * tid] = at[group[6u + 4u * tid] & 255u] - pc.base;
+    // Every other route to an expert follows its first one.
+    if (routed) *route = at[first_of[id]];
+    if (pc.grouped != 0u && tid < experts) group[4u + 4u * tid] = at[first_of[in_table & 255u]] - pc.base;
+    if (listed) group[pc.grouped + tid] = (in_list & 0xffff0000u) | (at[first_of[in_list & 255u]] - pc.base);
 }
 
 // How many of 256 keys come before key[e], the lower index first among equals.
@@ -11573,12 +11618,12 @@ static __device__ __forceinline__ unsigned zinc_key_rank(const unsigned* key, un
 
 // A longer prompt chunk: every missing expert is fetched, so that it crosses
 // the bus once however many tiles read it. They replace the previous layer's,
-// then this layer's that the chunk does not use, the least recently used
-// first: the prompt is done with the previous layer, and no other's wait is as
+// then this layer's that the chunk does not use, those worth the least first:
+// the prompt is done with the previous layer, and no other's wait is as
 // long. The ids of tile_expert's first `tiles` tiles (what the expert-grouped
 // GEMMs read) become places too. With T = 0 there are no routes yet: every
 // expert the layer misses is listed, ahead of it, to replace the `prev`
-// layer's. One the prompt then does not use is the first to go. block = 256.
+// layer's. One the prompt then does not use is worth no more than before. block = 256.
 extern "C" __global__ __launch_bounds__(256) void expert_cache_plan_batch(unsigned* routing, unsigned* tile_expert, unsigned* slot, unsigned* owner,
                                                                           unsigned* stamp, unsigned* plan, ExpertCachePush pc) {
     __shared__ unsigned last[256], at[256], incoming[256], unused[256], passed[256], in[256], out[512];
@@ -11593,7 +11638,7 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan_batch(unsign
     }
     __syncthreads();
     // Keys, `none` for an expert that is not a candidate: the last used first
-    // to come in, the least recently used first to go.
+    // to come in, the one worth the least first to go.
     const unsigned use = last[e];
     unsigned s = 0u, p = 0u;
     if (e < pc.n_experts) {
@@ -11601,7 +11646,7 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan_batch(unsign
         p = slot[pc.prev + e];
     }
     const bool held = s >= pc.base, ahead = pc.T == 0u;
-    if (held && use != 0u) stamp[s - pc.base] = pc.tick + use - 1u;
+    if (held && use != 0u) stamp[s - pc.base] = expert_worth(stamp[s - pc.base], pc.tick + use - 1u);
     at[e] = s;
     incoming[e] = held || e >= pc.n_experts ? none : ahead ? e : use != 0u ? ~use : none;
     unused[e] = held && !ahead && use == 0u ? stamp[s - pc.base] : none;
@@ -11617,10 +11662,12 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan_batch(unsign
     const unsigned n = min(count[0], count[1] + count[2]); // any others are read where they are
     if (e < n) {
         const unsigned i = in[e], x = pc.first + i, o = out[e], place = slot[o], v = place - pc.base;
+        unsigned* const away = slot + pc.base;
         slot[o] = o;
+        away[o] = stamp[v];
         slot[x] = place;
         owner[v] = x;
-        stamp[v] = ahead ? 0u : pc.tick + last[i] - 1u;
+        stamp[v] = ahead ? away[x] : expert_worth(away[x], pc.tick + last[i] - 1u);
         plan[1u + 2u * e] = v;
         plan[2u + 2u * e] = x;
         at[i] = place;
@@ -11639,7 +11686,10 @@ extern "C" __global__ __launch_bounds__(256) void expert_cache_plan_batch(unsign
 // block = 256.
 extern "C" __global__ __launch_bounds__(256) void expert_cache_lend(unsigned* slot, unsigned* owner, unsigned* stamp, ExpertCachePush pc) {
     for (unsigned s = pc.first + threadIdx.x; s < pc.vram; s += 256u) {
-        if (owner[s] != 0xFFFFFFFFu) slot[owner[s]] = owner[s];
+        if (owner[s] != 0xFFFFFFFFu) {
+            slot[owner[s]] = owner[s];
+            slot[pc.base + owner[s]] = stamp[s];
+        }
         owner[s] = 0xFFFFFFFFu;
         stamp[s] = 0u;
     }

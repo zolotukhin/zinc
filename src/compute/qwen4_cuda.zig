@@ -78,8 +78,9 @@ pub const many_blocks: u32 = 64;
 pub const many_threads: u32 = 512;
 const many_mixer_counts: u32 = 32;
 /// Words of its router's expert table: how many experts there are, where each has its
-/// rows in the list, and the list.
-pub const many_table_words: u32 = 4 + 4 * 256 + 256;
+/// rows in the list, and from many_table_list on the list.
+pub const many_table_words: u32 = many_table_list + 256;
+pub const many_table_list: u32 = 4 + 4 * 256;
 /// Bytes that its input projections' and mixers' blocks keep parts of their sums in.
 pub const many_parts_bytes: usize = (64 + 512 + 64 * 512 * 13) * @sizeOf(f32);
 /// qwen4_resident_rows.cu's launches: a block for each of 32 processors, and its
