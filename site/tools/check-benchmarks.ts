@@ -6,17 +6,18 @@ import axe from 'axe-core';
 import data from '../src/data/zinc-performance.json';
 import inklingPrefill from '../src/data/inkling-rx9070xt-prefill.json';
 import {
-  aggregate,
-  draftingLabel,
   formatDate,
   formatDuration,
   formatNumber,
   hasDraftingRuns,
+  metric,
+  pairAverages,
+  pairNotes,
+  pairsFor,
   phaseSeconds,
   phaseWork,
-  rowNotes,
-  rowsFor,
   scenarioOrder,
+  speedup,
   tokenSpan,
 } from '../src/lib/benchmark-view';
 
@@ -122,62 +123,83 @@ try {
       formatDate(target.generated_at),
     ])
       assert.ok(heading.includes(text), `${target.id}: ${text}`);
-    const modes = hasDraftingRuns(target) ? (['off', 'on'] as const) : (['off'] as const);
-    for (const mode of modes) {
-      if (modes.length > 1) await panel.locator(`[data-mtp-mode="${mode}"]`).click();
-      for (const scenarioId of scenarioOrder) {
-        const button = panel.locator(`[data-bench-scenario="${scenarioId}"]`);
-        if ((await button.count()) === 0) continue;
-        await button.click();
-        const visible = panel.locator('[data-bench-scenario-panel]:visible');
-        assert.equal(await visible.count(), 1);
-        const rows = rowsFor(target, scenarioId, mode);
-        const summary = aggregate(rows);
-        for (const phase of ['prefill', 'decode'] as const) {
-          const average = summary[phase];
-          assert.equal(
-            (await visible.locator(`[data-summary="${phase}"]`).innerText()).replace(/\s+/g, ' '),
-            average == null ? '—' : `${formatNumber(average)} tok/s`,
+    for (const scenarioId of scenarioOrder) {
+      const button = panel.locator(`[data-bench-scenario="${scenarioId}"]`);
+      if ((await button.count()) === 0) continue;
+      await button.click();
+      const visible = panel.locator('[data-bench-scenario-panel]:visible');
+      assert.equal(await visible.count(), 1);
+      const pairs = pairsFor(target, scenarioId);
+      const rows = pairs.flatMap((pair) => pair.runs.map((run) => run.row));
+      const summary = pairAverages(pairs);
+      for (const phase of ['prefill', 'decode'] as const) {
+        const tile = visible.locator(`[data-summary="${phase}"]`);
+        for (const mode of ['off', 'on'] as const) {
+          const average = mode === 'off' || summary.both ? summary[mode][phase] : null;
+          assert.deepEqual(
+            await tile.locator(`[data-average="${mode}"]`).allInnerTexts(),
+            average == null ? [] : [formatNumber(average)],
           );
         }
-        const promptTokens = tokenSpan(rows, 'prompt_tokens');
-        assert.equal(
-          (await visible.locator('[data-summary="tokens"]').innerText()).replace(/\s+/g, ' '),
-          promptTokens ? `${promptTokens} → ${tokenSpan(rows, 'generated_tokens')} tokens` : '—',
+      }
+      const promptTokens = tokenSpan(rows, 'prompt_tokens');
+      assert.equal(
+        (await visible.locator('[data-summary="tokens"] strong').innerText()).replace(/\s+/g, ' '),
+        promptTokens ? `${promptTokens} → ${tokenSpan(rows, 'generated_tokens')} tokens` : '—',
+      );
+      // Drafting off and on have a legend wherever both are shown.
+      assert.equal(
+        await visible.locator('.legend').count(),
+        pairs.some((pair) => pair.runs.length > 1) ? 1 : 0,
+      );
+      assert.deepEqual(
+        await visible
+          .locator('[data-bench-model]')
+          .evaluateAll((cards) => cards.map((card) => card.getAttribute('data-bench-model'))),
+        pairs.map((pair) => pair.model.id),
+      );
+      // Bars share one scale per phase across every model, drafting off and on.
+      const scale = Object.fromEntries(
+        (['prefill_tps', 'decode_tps'] as const).map((phase) => [
+          phase,
+          Math.max(...rows.map((row) => row.zinc?.[phase]?.median ?? 0)),
+        ]),
+      );
+      for (const pair of pairs) {
+        const card = visible.locator(`[data-bench-model="${pair.model.id}"]`);
+        const notes = pairNotes(pair);
+        const recorded = card.locator('[data-row-notes]');
+        assert.equal(await recorded.count(), notes.length ? 1 : 0);
+        if (notes.length) {
+          const text = await recorded.innerText();
+          for (const note of notes) assert.ok(text.includes(note.text));
+          const notesAboveRates = await card.evaluate((model) => {
+            const note = model.querySelector('[data-row-notes]');
+            const phase = model.querySelector('[data-phase]');
+            return (
+              note != null &&
+              phase != null &&
+              note.getBoundingClientRect().bottom <= phase.getBoundingClientRect().top + 1
+            );
+          });
+          assert.ok(notesAboveRates, 'row notes must appear above rates');
+        }
+        const factor = speedup(pair, 'decode_tps');
+        assert.deepEqual(
+          await card.locator('[data-speedup]').allInnerTexts(),
+          factor == null ? [] : [`${factor.toFixed(2)}×`],
         );
-        // Bars share one scale per phase across every row of both drafting modes.
-        const scale = Object.fromEntries(
-          (['prefill_tps', 'decode_tps'] as const).map((phase) => [
-            phase,
-            Math.max(
-              ...modes
-                .flatMap((other) => rowsFor(target, scenarioId, other))
-                .map((row) => row.zinc?.[phase]?.median ?? 0),
-            ),
-          ]),
+        const badge = await card.locator('.drafting-badge').innerText();
+        const drafted = pair.runs.find((run) => run.mode === 'on');
+        assert.match(
+          badge,
+          drafted ? /^Drafts: (MTP|DSpark|block drafter)$/ : /^Measured with drafting off$/,
         );
-        for (const row of rows) {
-          const card = visible.locator(`[data-bench-model="${row.model.id}"]`);
-          const notes = rowNotes(row);
-          const recorded = card.locator('[data-row-notes]');
-          assert.equal(await recorded.count(), notes.length ? 1 : 0);
-          if (notes.length) {
-            const text = await recorded.innerText();
-            for (const note of notes) assert.ok(text.includes(note.text));
-            const notesAboveRates = await card.evaluate((model) => {
-              const note = model.querySelector('[data-row-notes]');
-              const phase = model.querySelector('[data-phase]');
-              return (
-                note != null &&
-                phase != null &&
-                note.getBoundingClientRect().bottom <= phase.getBoundingClientRect().top + 1
-              );
-            });
-            assert.ok(notesAboveRates, 'row notes must appear above rates');
-          }
+        await card.locator('.row-evidence > summary').click();
+        for (const { mode, row } of pair.runs) {
           for (const phase of ['prefill_tps', 'decode_tps'] as const) {
-            const value = row.zinc?.[phase]?.median ?? row.zinc?.[phase]?.avg;
-            const cell = card.locator(`[data-phase="${phase}"]`);
+            const value = metric(row.zinc?.[phase]);
+            const cell = card.locator(`[data-phase="${phase}"] [data-run="${mode}"]`);
             assert.equal(
               await cell.locator('[data-rate]').innerText(),
               value == null ? '—' : value.toFixed(1),
@@ -194,44 +216,50 @@ try {
             assert.ok(Math.abs(width - (100 * (value ?? 0)) / scale[phase]) < 0.01, `${width}%`);
           }
           assert.equal(
-            await card.locator('[data-total]').innerText(),
+            await card.locator(`.total-time [data-run="${mode}"] [data-total]`).innerText(),
             formatDuration(phaseSeconds(row.zinc)),
           );
-          await card.locator('.row-evidence > summary').click();
-          const zincEvidence = (label: string) =>
+          const evidence = (label: string) =>
             card
               .locator('tbody tr')
-              .filter({
-                has: page.getByRole('rowheader', { name: label, exact: true }),
-              })
-              .locator('td')
-              .first();
-          const measured = await zincEvidence('Measured runs').innerText();
-          assert.equal(measured, String(row.zinc?.decode_tps?.samples?.length ?? 'Not recorded'));
-          const ms = row.zinc?.ms_per_token?.median ?? row.zinc?.ms_per_token?.avg;
+              .filter({ has: page.getByRole('rowheader', { name: label, exact: true }) })
+              .locator(`td[data-run="${mode}"]`);
           assert.equal(
-            await zincEvidence('Decode time per token (ms)').innerText(),
+            await evidence('Measured runs').innerText(),
+            String(row.zinc?.decode_tps?.samples?.length ?? 'Not recorded'),
+          );
+          const ms = metric(row.zinc?.ms_per_token);
+          assert.equal(
+            await evidence('Decode time per token (ms)').innerText(),
             ms == null ? 'Not recorded' : ms.toFixed(1),
           );
-          if (row.model.server_kv_cache) {
+          if (pair.model.server_kv_cache)
             assert.equal(
-              await zincEvidence('K/V cache').innerText(),
-              row.model.server_kv_cache.zinc ?? 'Not recorded',
+              await evidence('K/V cache').innerText(),
+              pair.model.server_kv_cache.zinc ?? 'Not recorded',
             );
-          }
-          assert.equal(
-            await card.locator('.prompt code').textContent(),
-            row.prompt ?? 'Not recorded',
-          );
-          assert.equal(await card.locator('.drafting-badge').innerText(), draftingLabel(row.zinc));
-          await card.locator('.row-evidence > summary').click();
+          if (mode === 'on')
+            assert.equal(
+              await evidence('Draft acceptance (%)').innerText(),
+              formatNumber(metric(row.zinc.speculative_decoding.acceptance_pct)),
+            );
         }
-        const url = new URL(page.url());
-        assert.equal(url.hash, `#${target.id}`);
-        assert.equal(url.searchParams.get('workload') ?? 'core', scenarioId);
-        assert.equal(url.searchParams.get('mtp') ?? 'off', mode);
-        views++;
+        assert.deepEqual(await card.locator('.evidence-body thead th').allInnerTexts(), [
+          'Recorded metric',
+          ...pair.runs.map((run) => `Drafting ${run.mode}`),
+        ]);
+        assert.equal(await card.locator('.preview').count(), pair.runs.length);
+        assert.equal(
+          await card.locator('.prompt code').textContent(),
+          pair.runs[0].row.prompt ?? 'Not recorded',
+        );
+        await card.locator('.row-evidence > summary').click();
       }
+      const url = new URL(page.url());
+      assert.equal(url.hash, `#${target.id}`);
+      assert.equal(url.searchParams.get('workload') ?? 'core', scenarioId);
+      assert.equal(url.searchParams.has('mtp'), false);
+      views++;
     }
   }
 
@@ -242,10 +270,12 @@ try {
 
   const draftingTarget = data.targets.find(hasDraftingRuns);
   assert.ok(draftingTarget, 'at least one published target has drafting measurements');
+  // Links from when drafting had a switch still lead to their platform and workload.
   await page.goto(`${base}/zinc/benchmarks/?workload=context-long&mtp=on#${draftingTarget.id}`);
   await page.waitForSelector('[data-benchmarks][data-initialized="true"]');
   const amd = page.locator(`[data-bench-target-panel="${draftingTarget.id}"]`);
-  assert.equal(await amd.locator('[data-mtp-mode="on"]').getAttribute('aria-pressed'), 'true');
+  assert.equal((await amd.locator('[data-run="off"]:visible').count()) > 0, true);
+  assert.equal((await amd.locator('[data-run="on"]:visible').count()) > 0, true);
   assert.equal(
     await amd.locator('[data-bench-scenario="context-long"]').getAttribute('aria-pressed'),
     'true',
@@ -368,7 +398,7 @@ try {
   assert.equal(await plain.locator('noscript .notice').isVisible(), true);
   await noJs.close();
   console.log(
-    `Benchmarks verified: ${views} workload/MTP views, exact fixture data, source details, links, sharing, keyboard controls, no-JS content, and 50 responsive/theme/accessibility layouts.`,
+    `Benchmarks verified: ${views} workload views with drafting off and on, exact fixture data, source details, links, sharing, keyboard controls, no-JS content, and 50 responsive/theme/accessibility layouts.`,
   );
 } finally {
   await browser.close();

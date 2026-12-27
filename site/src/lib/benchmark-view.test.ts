@@ -11,6 +11,9 @@ import {
   isLegacyTarget,
   metric,
   namesOtherEngine,
+  pairAverages,
+  pairNotes,
+  pairsFor,
   phaseSeconds,
   phaseWork,
   protocolLabel,
@@ -20,6 +23,7 @@ import {
   rowsFor,
   sampleRange,
   scenarioOrder,
+  speedup,
   tokenSpan,
   zincNote,
 } from './benchmark-view';
@@ -358,7 +362,6 @@ test('rows need no second engine and take models with one drafting mode or both'
     ['paired', 30],
   ]);
   expect(aggregate(rowsFor(recorded, 'core', 'off'))).toMatchObject({ completed: 2, total: 3 });
-  // One drafting run is enough for the switch, or that model would stay hidden.
   expect(hasDraftingRuns({ models: [onOnly] })).toBe(true);
   expect(hasDraftingRuns({ models: [offOnly] })).toBe(false);
 });
@@ -381,15 +384,112 @@ test('drafting off never silently displays an unpaired speculative measurement',
   const [off] = rowsFor(recorded, 'core', 'off');
   expect(metric(off.zinc.decode_tps)).toBeNull();
   // The review belongs to the drafting-on run.
-  expect(rowNotes(off)).toEqual([
-    {
-      text: 'Only a run with drafting on was recorded. Set speculative decoding to On to see it.',
-    },
-  ]);
-  expect(draftingLabel(off.zinc)).toBe('Drafting off · not measured');
+  expect(qualityStatus(off).tone).not.toBe('caution');
   const [on] = rowsFor(recorded, 'core', 'on');
   expect(metric(on.zinc.decode_tps)).toBe(100);
   expect(qualityStatus(on).tone).toBe('caution');
+  // Side by side, the model has the one run that was measured.
+  const [pair] = pairsFor(recorded, 'core');
+  expect(pair.runs.map(({ mode, row }) => [mode, metric(row.zinc.decode_tps)])).toEqual([
+    ['on', 100],
+  ]);
+  expect(speedup(pair, 'decode_tps')).toBeNull();
+});
+
+test('a model shows its runs with drafting off and on side by side', () => {
+  const model = (id: string, scenario: any) => ({
+    id,
+    label: id,
+    scenarios: [{ id: 'core', ...scenario }],
+  });
+  const paired = (id: string, off: number, on: number) =>
+    model(id, { ...row(drafting(on)), variants: { mtp_off: row(engine(off)) } });
+  const recorded = {
+    models: [
+      paired('a', 10, 25),
+      paired('b', 30, 35),
+      model('c', row(engine(1000))),
+      model('d', row(drafting(2000))),
+    ],
+  };
+  const pairs = pairsFor(recorded, 'core');
+  const rates = (list: typeof pairs) =>
+    list.map((pair) => pair.runs.map(({ mode, row }) => [mode, metric(row.zinc.decode_tps)]));
+  expect(rates(pairs)).toEqual([
+    [
+      ['off', 10],
+      ['on', 25],
+    ],
+    [
+      ['off', 30],
+      ['on', 35],
+    ],
+    [['off', 1000]],
+    [['on', 2000]],
+  ]);
+  expect(pairs.map((pair) => speedup(pair, 'decode_tps'))).toEqual([2.5, 35 / 30, null, null]);
+  // Both averages are of the two models that have both runs.
+  expect(pairAverages(pairs)).toMatchObject({
+    off: { decode: 20 },
+    on: { decode: 30 },
+    both: true,
+    models: 2,
+    total: 4,
+  });
+  // Without such a model, they are of the runs there are.
+  expect(pairAverages(pairs.slice(2, 3))).toMatchObject({
+    off: { decode: 1000 },
+    on: { decode: null },
+    both: false,
+    models: 1,
+    total: 1,
+  });
+});
+
+test('a flagged run takes its model out of the averages and names its drafting mode', () => {
+  const flagged = { tone: 'caution', note: 'Repeated a sentence.' };
+  const scenario = (on: any, off: any) => ({
+    models: [
+      {
+        id: 'm',
+        label: 'm',
+        scenarios: [
+          { id: 'core', ...row(drafting(30)), ...on, variants: { mtp_off: { ...row(), ...off } } },
+        ],
+      },
+    ],
+  });
+  const [one] = pairsFor(scenario({ output_quality: flagged }, {}), 'core');
+  expect(speedup(one, 'decode_tps')).toBeNull();
+  expect(pairNotes(one)).toEqual([
+    {
+      text: 'Drafting on: Repeated a sentence. The recorded rates are shown and left out of the averages.',
+      href: undefined,
+    },
+  ]);
+  // A finding about both runs is said once.
+  const [all] = pairsFor(
+    scenario({ output_quality: flagged }, { output_quality: flagged }),
+    'core',
+  );
+  expect(pairNotes(all).map((note) => note.text)).toEqual([
+    'Repeated a sentence. The recorded rates are shown and left out of the averages.',
+  ]);
+  expect(pairAverages([one])).toMatchObject({ off: { decode: 10 }, both: false, models: 1 });
+  expect(pairAverages([all])).toMatchObject({ off: { decode: null }, models: 0, total: 1 });
+});
+
+test('every published drafting run stands beside its plain one on ROCm', () => {
+  for (const scenarioId of scenarioOrder) {
+    const pairs = pairsFor(target('rdna-rocm'), scenarioId);
+    expect(pairs.length).toBe(target('rdna-rocm').models.length);
+    for (const pair of pairs) {
+      expect(pair.runs.map((run) => run.mode)).toEqual(['off', 'on']);
+      expect(pair.runs[0].row.prompt).toBe(pair.runs[1].row.prompt);
+      expect(speedup(pair, 'decode_tps')).toBeGreaterThan(1);
+    }
+    expect(pairAverages(pairs)).toMatchObject({ both: true, models: pairs.length });
+  }
 });
 
 test('each drafting mode uses its own output quality, date and source', () => {

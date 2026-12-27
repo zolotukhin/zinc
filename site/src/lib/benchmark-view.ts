@@ -58,7 +58,7 @@ function drafts(run: BenchmarkRecord | undefined) {
   return run?.speculative_decoding?.enabled === true;
 }
 
-/** Whether the target needs a drafting switch: any recorded run drafted. */
+/** Whether any recorded run of the target drafted. */
 export function hasDraftingRuns(target: BenchmarkRecord) {
   return target.models.some((model: BenchmarkRecord) =>
     scenarios(model).some((scenario) => drafts(scenario.zinc)),
@@ -67,7 +67,6 @@ export function hasDraftingRuns(target: BenchmarkRecord) {
 
 // Missing telemetry is unknown, never evidence that drafting was off.
 export function draftingLabel(run: BenchmarkRecord | undefined) {
-  if (run?.unavailable_reason === onlyDrafted) return 'Drafting off · not measured';
   const drafting = run?.speculative_decoding;
   if (typeof drafting?.enabled !== 'boolean') return 'Drafting not recorded';
   if (!drafting.enabled) return 'Drafting off';
@@ -237,6 +236,59 @@ export function rowsFor(
     );
 }
 
+export interface DraftingPair {
+  model: BenchmarkRecord;
+  /** The recorded runs, drafting off first. */
+  runs: { mode: DraftingMode; row: BenchmarkRecord }[];
+}
+
+/** One workload's models, each with its runs side by side: drafting off and on. */
+export function pairsFor(target: BenchmarkRecord, scenarioId: string): DraftingPair[] {
+  const drafted = rowsFor(target, scenarioId, 'on');
+  return rowsFor(target, scenarioId, 'off').map((off) => {
+    const on = drafted.find((row) => row.model.id === off.model.id);
+    const runs: DraftingPair['runs'] = [];
+    if (off.zinc?.unavailable_reason !== onlyDrafted) runs.push({ mode: 'off', row: off });
+    if (on) runs.push({ mode: 'on', row: on });
+    return { model: off.model, runs };
+  });
+}
+
+function counts(row: BenchmarkRecord) {
+  return (metric(row.zinc?.decode_tps) ?? 0) > 0 && qualityStatus(row).tone !== 'caution';
+}
+
+/** How many times the speed with drafting off a phase has with it on, or null. */
+export function speedup(pair: DraftingPair, phase: Phase): number | null {
+  if (pair.runs.length < 2 || !pair.runs.every(({ row }) => counts(row))) return null;
+  const [off, on] = pair.runs.map(({ row }) => metric(row.zinc?.[phase]));
+  return off && on ? on / off : null;
+}
+
+/**
+ * Mean rates with drafting off and on. Both are of the same models: those with a
+ * run of each. Where no model has both, the means are of the runs there are.
+ */
+export function pairAverages(pairs: DraftingPair[]) {
+  const both = pairs.filter(
+    (pair) => pair.runs.length === 2 && pair.runs.every(({ row }) => counts(row)),
+  );
+  const used = both.length
+    ? both
+    : pairs.filter((pair) => pair.runs.some(({ row }) => counts(row)));
+  const mean = (mode: DraftingMode) =>
+    aggregate(
+      used.flatMap((pair) => pair.runs.filter((run) => run.mode === mode)).map((run) => run.row),
+    );
+  return {
+    off: mean('off'),
+    on: mean('on'),
+    both: both.length > 0,
+    models: used.length,
+    total: pairs.length,
+  };
+}
+
 /** Tokens and seconds behind one phase rate, from the recorded medians. */
 export function phaseWork(run: BenchmarkRecord | undefined, phase: Phase) {
   const tokens =
@@ -255,9 +307,7 @@ export function phaseSeconds(run: BenchmarkRecord | undefined): number | null {
 }
 
 export function aggregate(rows: BenchmarkRecord[]) {
-  const completed = rows.filter(
-    (row) => (metric(row.zinc?.decode_tps) ?? 0) > 0 && qualityStatus(row).tone !== 'caution',
-  );
+  const completed = rows.filter(counts);
   const mean = (phase: Phase) => {
     const values = completed
       .map((row) => metric(row.zinc?.[phase]))
@@ -313,14 +363,13 @@ export function qualityStatus(row: BenchmarkRecord) {
   return flagsZinc(row.output_quality) ? row.output_quality : observed;
 }
 
-export function rowNotes(row: BenchmarkRecord): { text: string; href?: string }[] {
-  const notes: { text: string; href?: string }[] = [];
+export type RowNote = { text: string; href?: string };
+
+export function rowNotes(row: BenchmarkRecord): RowNote[] {
+  const notes: RowNote[] = [];
   if (row.zinc?.unavailable_reason)
     notes.push({
-      text:
-        row.zinc.unavailable_reason === onlyDrafted
-          ? `${onlyDrafted} Set speculative decoding to On to see it.`
-          : 'This measurement is unavailable. The details below give the recorded reason.',
+      text: 'This measurement is unavailable. The details below give the recorded reason.',
     });
   // Missing telemetry must not hide a later correctness review of the same run.
   const quality = qualityStatus(row);
@@ -330,4 +379,18 @@ export function rowNotes(row: BenchmarkRecord): { text: string; href?: string }[
       href: quality.source_url,
     });
   return notes;
+}
+
+/** A pair's notes. One that not every run has names its drafting mode. */
+export function pairNotes(pair: DraftingPair): RowNote[] {
+  const byRun = pair.runs.map(({ mode, row }) => ({ mode, notes: rowNotes(row) }));
+  const all = new Map(byRun.flatMap(({ notes }) => notes).map((note) => [note.text, note]));
+  return [...all.values()].map((note) => {
+    const modes = byRun
+      .filter(({ notes }) => notes.some((other) => other.text === note.text))
+      .map(({ mode }) => mode);
+    return modes.length === byRun.length
+      ? note
+      : { ...note, text: `Drafting ${modes.join(' and ')}: ${note.text}` };
+  });
 }
