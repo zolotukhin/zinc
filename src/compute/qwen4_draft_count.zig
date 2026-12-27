@@ -121,9 +121,9 @@ pub const DraftCount = struct {
 pub const BlockCount = struct {
     /// Running time of a verify of k drafts (ms), index k; seeded from R9700
     /// timings, which give the curve's shape where a count was not timed.
-    verify_ms: [max_draft + 1]f32 = .{ 0, 7.1, 7.5, 8.3, 10.0, 10.6, 11.2, 11.8 },
+    verify_ms: [max_draft + 1]f32 = .{ 0, 6.7, 7.2, 7.6, 8.8, 9.3, 9.7, 10.2 },
     /// Running time of a draft (ms).
-    draft_ms: f32 = 1.0,
+    draft_ms: f32 = 0.75,
 
     /// The count for proposals with these chances; `limit` is 1 or more.
     pub fn choose(self: *const BlockCount, chance: []const f32, limit: u32) u32 {
@@ -156,19 +156,19 @@ pub const BlockCount = struct {
 /// millisecond.
 pub const PassCount = struct {
     pub const max_requests = 8;
-    pub const max_rows = 8;
+    pub const max_rows = 16;
 
     /// Running time of a pass (ms), by its requests and by its rows, one fewer
     /// each; seeded from R9700 timings.
     pass_ms: [max_requests][max_rows]f32 = seeds: {
         var ms: [max_requests][max_rows]f32 = undefined;
-        for (&ms, 0..) |*of, others| for (of, [max_rows]f32{ 6.3, 7.1, 7.5, 8.3, 10.0, 10.6, 11.2, 11.8 }) |*m, one| {
+        for (&ms, 0..) |*of, others| for (of, [max_rows]f32{ 6.3, 7.1, 7.5, 8.3, 10.0, 10.6, 11.2, 11.8, 14.0, 14.6, 15.2, 15.8, 16.4, 17.0, 17.6, 18.2 }) |*m, one| {
             m.* = one + 0.35 * @as(f32, @floatFromInt(others));
         };
         break :seeds ms;
     },
     /// Running time of a draft with so many sets of eight rows (ms).
-    draft_ms: [max_requests + 1]f32 = .{ 0, 0.75, 1.0, 1.3, 1.6, 1.9, 2.2, 2.5, 2.8 },
+    draft_ms: [max_requests + 1]f32 = .{ 0, 0.75, 0.95, 1.2, 1.45, 1.7, 1.95, 2.2, 2.45 },
 
     /// Who gets proposals, and how many.
     pub const Block = struct {
@@ -181,7 +181,7 @@ pub const PassCount = struct {
     /// requests want some. Eight rows cost 0.3 ms, so where few of them get into
     /// the pass, several requests share them, and not all have their turn.
     pub fn block(requests: u32, free: u32) Block {
-        if (2 * free >= 5 * requests) return .{ .requests = requests, .rows = 8 };
+        if (free >= 4 * requests) return .{ .requests = requests, .rows = 8 };
         if (2 * free >= requests) return .{ .requests = @min(requests, free + 1), .rows = 4 };
         return .{ .requests = @min(requests, 4), .rows = 2 };
     }
@@ -336,7 +336,8 @@ test "a block draft's count follows its chances" {
     try std.testing.expectEqual(@as(u32, 3), b.choose(&.{ 1, 1, 1, 0.3, 0.3, 0.3, 0.3 }, 7));
     // Where every further row is dear, fewer.
     for (0..200) |_| b.observe(3, 24, 1);
-    try std.testing.expect(b.verify_ms[3] > 23 and b.verify_ms[7] > 11.8);
+    try std.testing.expect(b.verify_ms[3] > 23 and b.verify_ms[7] > 10.2);
+    for (0..200) |_| for (4..max_draft + 1) |k| b.observe(@intCast(k), 24, 1);
     try std.testing.expect(b.choose(&.{ 0.9, 0.8, 0.8, 0.3, 0.3, 0.3, 0.3 }, 7) < 3);
 }
 
@@ -358,13 +359,26 @@ test "a pass takes the likeliest proposals of all its requests" {
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0 }, &counts);
 }
 
+test "passes of up to sixteen rows have drafts for eight requests" {
+    const p: PassCount = .{};
+    var counts: [8]u32 = undefined;
+    const sure: [7]f32 = @splat(0.97);
+    p.choose(&@as([8][]const f32, @splat(sure[0..3])), 16, 4, &counts);
+    try std.testing.expectEqualSlices(u32, &@as([8]u32, @splat(1)), &counts);
+    // Few requests get more rows each, and only as many as pay.
+    p.choose(&@as([4][]const f32, @splat(&sure)), 16, 4, counts[0..4]);
+    try std.testing.expectEqual(@as(u32, 12), counts[0] + counts[1] + counts[2] + counts[3]);
+    p.choose(&@as([8][]const f32, @splat(&.{0.1})), 16, 4, &counts);
+    try std.testing.expectEqualSlices(u32, &@as([8]u32, @splat(0)), &counts);
+}
+
 test "requests share a draft's rows where the pass has few to spare" {
     // With passes of eight rows, by the number of requests, and of 16.
-    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 4 }, .{ 4, 4 }, .{ 4, 4 }, .{ 4, 2 }, .{ 4, 2 } }, 1..) |wanted, n| {
+    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 4 }, .{ 3, 4 }, .{ 4, 4 }, .{ 4, 4 }, .{ 4, 2 }, .{ 4, 2 } }, 1..) |wanted, n| {
         const b = PassCount.block(@intCast(n), @intCast(8 - n));
         try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
     }
-    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 4, 8 }, .{ 5, 4 }, .{ 6, 4 }, .{ 7, 4 }, .{ 8, 4 } }, 1..) |wanted, n| {
+    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 4, 4 }, .{ 5, 4 }, .{ 6, 4 }, .{ 7, 4 }, .{ 8, 4 } }, 1..) |wanted, n| {
         const b = PassCount.block(@intCast(n), @intCast(16 - n));
         try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
     }

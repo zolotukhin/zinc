@@ -51,20 +51,51 @@ const NormDownUpPush = extern struct { c: HcPush, d: MatvecPush, u: UpMixPush, p
 const NormDownUpXPush = extern struct { p: NormDownUpPush, x_target: u32 };
 /// Byte-matches `MixerPush` in qwen4_rows.cu.
 const RowsMixerPush = extern struct { p: NormDownUpPush, x_target: u32, streams_target: u32 };
-/// The rows of a pass that qwen4_rows.cu (up to four) and qwen4_wide_rows.cu (from
-/// rows_wide_min) have kernels for (ForwardCuda.rowsKernels), and their mixers'
-/// blocks for the down projection and the up mix.
+/// The rows of a pass that qwen4_rows.cu (up to four), qwen4_wide_rows.cu (from
+/// rows_wide_min) and qwen4_many_rows.cu (from rows_many_min) have kernels for
+/// (ForwardCuda.rowsKernels), and the first two's mixers' blocks for the down
+/// projection and the up mix.
 pub const rows_min: u32 = 2;
+/// Most rows of one text: a verify's.
 pub const rows_max: u32 = 8;
+/// Most rows of a pass that several texts share.
+pub const pass_rows_max: u32 = 16;
 pub const rows_wide_min: u32 = 5;
+pub const rows_many_min: u32 = rows_max + 1;
 pub const rows_down_blocks: u32 = 32;
 const rows_up_blocks: u32 = 64;
-/// A kernel each for two, three and four rows, and one for five to eight.
-const rows_kernels = [_]u32{ 2, 3, 4, 8 };
+/// A kernel each for two, three and four rows, one for five to eight, and one for more.
+const rows_kernels = [_]u32{ 2, 3, 4, rows_max, pass_rows_max };
 const RowsPipes = [rows_kernels.len]CudaPipeline;
 /// The kernel of `pipes` for a pass of `T` rows.
 pub fn rowsPipe(pipes: *const RowsPipes, T: u32) *const CudaPipeline {
-    return &pipes[@min(T, rows_wide_min) - rows_min];
+    return &pipes[if (T >= rows_many_min) rows_kernels.len - 1 else @min(T, rows_wide_min) - rows_min];
+}
+/// qwen4_many_rows.cu's launches: their blocks and a block's threads (the router,
+/// gate/up and the out projection have others), and how many of a mixer's blocks
+/// have combines and how many the up mix.
+pub const many_blocks: u32 = 64;
+pub const many_threads: u32 = 512;
+const many_mixer_counts: u32 = 32;
+/// Words of its router's expert table: how many experts there are, where each has its
+/// rows in the list, and the list.
+pub const many_table_words: u32 = 4 + 4 * 256 + 256;
+/// Bytes that its input projections' and mixers' blocks keep parts of their sums in.
+pub const many_parts_bytes: usize = (64 + 512 + 64 * 512 * 13) * @sizeOf(f32);
+/// qwen4_resident_rows.cu's launches: a block for each of 32 processors, and its
+/// threads (the router and the recurrent step have 256).
+pub const resident_blocks: u32 = 32;
+pub const resident_threads: u32 = 512;
+/// In their push: the next launch is none of these, so no block waits for its blocks.
+pub const resident_last: u32 = 1;
+/// The counts and partial sums of its mixers, in bytes (kMixParts there).
+pub const resident_parts_bytes: usize = (576 + 8 * rows_max * 256) * @sizeOf(f32);
+/// A kernel for up to four rows, and one for up to eight.
+const resident_kernels = [_]u32{ 4, rows_max };
+const ResidentPipes = [resident_kernels.len]CudaPipeline;
+/// The kernel of `pipes` for a pass of `T` rows.
+pub fn residentPipe(pipes: *const ResidentPipes, T: u32) *const CudaPipeline {
+    return &pipes[@intFromBool(T > resident_kernels[0])];
 }
 /// A combine that combineDispatch left for the next mixer's launch
 /// (qwen4_hc_norm_down_up_*): the block output, the combine's push (the
@@ -157,7 +188,7 @@ pub const SlotRows = extern struct {
     }
 };
 /// kernels.cu's ZINC_SLOT_ROWS_MAX.
-pub const slot_rows_max = 8;
+pub const slot_rows_max = pass_rows_max;
 /// Byte-match kernels.cu's QsaRowsPush and Qwen4PleRowsPush.
 const QsaRowsPush = extern struct { key: QsaKeyPush, q: QsaQPush, score: QsaScorePush, sel: QsaSelectPush, raw_stride: u32, pooled_stride: u32, t: SlotRows };
 const PleRowsPush = extern struct { pc: PlePush, state_stride: u32, t: SlotRows };
@@ -363,6 +394,18 @@ const Pipes = struct {
     rows_out: RowsPipes,
     rows_router: RowsPipes,
     rows_down: RowsPipes,
+    /// Gate/up of more than eight rows, from the expert table of their router.
+    many_gate_up: CudaPipeline,
+    /// qwen4_resident_rows.cu's kernels (ForwardCuda.residentRows).
+    resident_mixer_q8: ResidentPipes,
+    resident_mixer_bf16: ResidentPipes,
+    resident_in: ResidentPipes,
+    resident_step: ResidentPipes,
+    resident_slot_step: CudaPipeline,
+    resident_out: ResidentPipes,
+    resident_router: ResidentPipes,
+    resident_gate_up: ResidentPipes,
+    resident_down: ResidentPipes,
     hc_combine_norm: CudaPipeline,
     qsa_store: CudaPipeline,
     qsa_pool: CudaPipeline,
@@ -524,9 +567,9 @@ pub const Qsa = struct {
     /// topDispatch's workspace: guesses, counts, block lists and their bits
     /// (kernels.cu's ZincQsaTopWs). Not made for a context too short to use it.
     top_ws: CudaBuffer = no_buffer,
-    /// Key lists of decode's token or a verify's first `list_rows` tokens,
-    /// `listStride()` words each: their count, then their cache positions in
-    /// order.
+    /// Key lists of decode's token, a verify's first `list_rows` tokens or the
+    /// rows of a slot pass, `listStride()` words each: their count, then their
+    /// cache positions in order.
     list: CudaBuffer,
     /// For the early indexer (kernels.cu's qwen4_qsa_early_score and _pick):
     /// each layer's last thresholds, then which blocks reach which guesses of
@@ -544,8 +587,8 @@ pub const Qsa = struct {
     /// the split costs three more launches.
     split_min_blocks: u32 = std.math.maxInt(u32),
 
-    /// Tokens whose key lists `list` holds: decode's one, or a speculative
-    /// verify's rows (forward_cuda's verify_attn_max_rows).
+    /// Tokens of one text whose key lists qsaDispatch writes: decode's one, or a
+    /// speculative verify's rows (forward_cuda's verify_attn_max_rows).
     pub const list_rows: u32 = 8;
     /// kernels.cu's zinc_qsa_ws_eq: words of a `ws` row before its per-word
     /// tie bits (three histograms and four words of state).
@@ -764,6 +807,15 @@ fn rowsPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8) !Row
     return pipes;
 }
 
+/// The kernels `role` of qwen4_resident_rows.cu, likewise.
+fn residentPipes(guard: anytype, src: [*:0]const u8, comptime role: []const u8) !ResidentPipes {
+    var pipes: ResidentPipes = @splat(.{ .handle = null, .max_threads = 0, .shared_mem = 0 });
+    if (comptime is_rocm) inline for (&pipes, resident_kernels) |*p, rows| {
+        p.* = try guard.createPipeline(src, std.fmt.comptimePrint("qwen4_resident{d}_{s}", .{ rows, role }));
+    };
+    return pipes;
+}
+
 pub const State = struct {
     layout: qwen4.Layout,
     n: u32,
@@ -916,6 +968,16 @@ pub const State = struct {
             .rows_out = try rowsPipes(guard, src, "out"),
             .rows_router = try rowsPipes(guard, src, "router"),
             .rows_down = try rowsPipes(guard, src, "down"),
+            .many_gate_up = try rocmPipe(guard, src, "qwen4_rows16_gate_up"),
+            .resident_mixer_q8 = try residentPipes(guard, src, "mixer_q8"),
+            .resident_mixer_bf16 = try residentPipes(guard, src, "mixer_bf16"),
+            .resident_in = try residentPipes(guard, src, "in"),
+            .resident_step = try residentPipes(guard, src, "step"),
+            .resident_slot_step = try rocmPipe(guard, src, "qwen4_resident_slot_step"),
+            .resident_out = try residentPipes(guard, src, "out"),
+            .resident_router = try residentPipes(guard, src, "router"),
+            .resident_gate_up = try residentPipes(guard, src, "gate_up"),
+            .resident_down = try residentPipes(guard, src, "down"),
             .hc_combine_norm = try guard.createPipeline(src, "qwen4_hc_combine_norm"),
             .qsa_store = try guard.createPipeline(src, "qwen4_qsa_store_keys"),
             .qsa_pool = try guard.createPipeline(src, "qwen4_qsa_pool"),
@@ -1180,7 +1242,7 @@ pub const State = struct {
             .tail_pass = tailPass(max_blocks, kpool, score_rows),
             .top_ws = if (top) try guard.createBuffer(top_words * @sizeOf(u32)) else no_buffer,
             .kv_dim = model.config.n_kv_heads * model.config.head_dim,
-            .list = try guard.createBuffer(@as(usize, Qsa.list_rows) * (1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
+            .list = try guard.createBuffer(@as(usize, slot_rows_max) * (1 + @as(usize, n_top) * kpool + kpool - 1) * @sizeOf(u32)),
         };
     }
 
@@ -1622,7 +1684,7 @@ pub const State = struct {
     /// scores and the key lists.
     pub fn qsaRowsFit(self: *const State, B: u32) bool {
         const qsa = if (self.qsa) |*q| q else return false;
-        return B <= qsa.cap and B <= qsa.score_rows and B <= Qsa.list_rows;
+        return B <= qsa.cap and B <= qsa.score_rows and B <= slot_rows_max;
     }
 
     /// qsaDispatch for rows of one Qwen4 multi-slot decode pass, each one token
@@ -2007,7 +2069,7 @@ pub const State = struct {
         fwd.splitk_parts = 0;
         fwd.splitk_scratch = null;
         fwd.act16_ready = false;
-        if (self.fused_up_mix and T <= up_mix_max_t and rank == 256) {
+        if (self.fused_up_mix and (T <= up_mix_max_t or fwd.rowsKernels(T)) and rank == 256) {
             const wtype: ?u32 = switch (tensors.up.info.type_) {
                 .q8_0 => 0,
                 .bf16 => 1,
@@ -2017,8 +2079,12 @@ pub const State = struct {
                 const um = UpMixPush{ .n = self.n, .hc = self.layout.hc, .rank = rank, .stride = stride, .wtype = wt };
                 // A few tokens share each weight read (a speculative verify).
                 if (T >= 2 and envOn("ZINC_QWEN4_UP_MIX_TOK")) {
-                    cmd.dispatch(&self.pipes.hc_up_mix_tok[T - 2], .{ ceilDiv(self.n, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
-                    return;
+                    if (T > up_mix_max_t) {
+                        if (self.upMixHalves(cmd, sc, &tensors.up.gpu_buffer, out, acc, &um, T)) return;
+                    } else {
+                        cmd.dispatch(&self.pipes.hc_up_mix_tok[T - 2], .{ ceilDiv(self.n, 8), 1, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
+                        return;
+                    }
                 }
                 cmd.dispatch(&self.pipes.hc_up_mix, .{ ceilDiv(self.n, 8), T, 1 }, .{ 256, 1, 1 }, &.{ &tensors.up.gpu_buffer, &sc.lo, &sc.xn, out, acc }, &um, @sizeOf(UpMixPush), 0);
                 return;
@@ -2061,6 +2127,30 @@ pub const State = struct {
         }
         fwd.projDispatch(cmd, tensors.up, &sc.lo_act, &sc.gate, hn, rank, T);
         cmd.dispatch(&self.pipes.hc_mix, .{ ceilDiv(self.n, 256), T, 1 }, .{ 256, 1, 1 }, &.{ &sc.xn, &sc.gate, out, acc }, &push, @sizeOf(HcPush), 0);
+    }
+
+    /// qwen4_hc_up_mix_tok over `T` rows in two launches, for more rows than it has
+    /// kernels for (up_mix_max_t); every row's words are the same. False, having
+    /// recorded nothing, where there is no memory for the views.
+    fn upMixHalves(self: *const State, cmd: *command.CudaCommand, sc: *const Scratch, up: *const CudaBuffer, out: *const CudaBuffer, acc: *const CudaBuffer, push: *const UpMixPush, T: u32) bool {
+        if (comptime !is_rocm) return false;
+        const first = ceilDiv(T, 2);
+        const rows = [2][2]u32{ .{ 0, first }, .{ first, T - first } };
+        const whole = [4]*const CudaBuffer{ &sc.lo, &sc.xn, out, acc };
+        const widths = [4]usize{ push.stride, self.layout.hc * self.n, self.n, self.n };
+        var views: [2][4]CudaBuffer = @splat(@splat(no_buffer));
+        defer for (&views) |*half| for (half) |*v| buffer.freeBuffer(v);
+        for (&views, rows) |*half, r| for (half, whole, widths) |*v, b, width| {
+            v.* = buffer.aliasBuffer(b, r[0] * width * f4, r[1] * width * f4) catch return false;
+        };
+        for (&views, rows, 0..) |*half, r, i| {
+            const pipe = &self.pipes.hc_up_mix_tok[r[1] - 2];
+            const bufs = [_]*const CudaBuffer{ up, &half[0], &half[1], &half[2], &half[3] };
+            const grid = [3]u32{ ceilDiv(self.n, 8), 1, 1 };
+            // The second starts beside the first, which waited for what both read.
+            if (i == 0) cmd.dispatch(pipe, grid, .{ 256, 1, 1 }, &bufs, push, @sizeOf(UpMixPush), 0) else cmd.dispatchUnordered(pipe, grid, .{ 256, 1, 1 }, &bufs, push, @sizeOf(UpMixPush), 0);
+        }
+        return true;
     }
 
     /// A one-token mixer's down projection and up mix in one launch
@@ -2161,7 +2251,7 @@ pub const State = struct {
             return false;
         }
         if (fwd.rowsKernels(T) and self.mixerFitsRegisters() and tensors.up.info.type_ == tensors.down.info.type_) {
-            self.rowsMixer(fwd, cmd, sc, p, tensors, stride, mixer, out, acc);
+            if (fwd.residentRows(T)) self.residentMixer(fwd, cmd, sc, p, tensors, stride, out, acc) else self.rowsMixer(fwd, cmd, sc, p, tensors, stride, mixer, out, acc);
             return true;
         }
         const hn = self.layout.hc * self.n;
@@ -2204,18 +2294,22 @@ pub const State = struct {
         return true;
     }
 
-    /// fusedNormDownUpTok's launch as qwen4_rows.cu and qwen4_wide_rows.cu have
-    /// it: every block is resident at once and reads its weights before it
-    /// waits. It goes early whenever the launch that wrote the block output
-    /// counts itself done. It leaves out the norm's F16 copy: only this mixer
-    /// could read that.
+    /// fusedNormDownUpTok's launch as qwen4_rows.cu, qwen4_wide_rows.cu and
+    /// qwen4_many_rows.cu have it: every block is resident at once and reads its
+    /// weights before it waits. It goes early whenever the launch that wrote the
+    /// block output counts itself done. It leaves out the norm's F16 copy: only
+    /// this mixer could read that.
     fn rowsMixer(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, stride: u32, mixer: Mixer, out: *const CudaBuffer, acc: *const CudaBuffer) void {
         const at = fwd.rowsTarget(p.hidden);
         // From five rows the down projection's blocks have the combines too, and
         // the inject values count apart (ForwardCuda.chainInject).
         const wide = p.T >= rows_wide_min;
-        const norm_blocks = if (wide) rows_down_blocks else 4 * p.T;
-        const grid = (if (wide) 0 else norm_blocks) + rows_down_blocks + rows_up_blocks;
+        const many = p.T >= rows_many_min;
+        const q8 = tensors.down.info.type_ == .q8_0;
+        const norm_blocks = if (many) many_mixer_counts else if (wide) rows_down_blocks else 4 * p.T;
+        // Of more than eight rows, those that add up the parts of the projection count.
+        const down_counts: u32 = if (!many) rows_down_blocks else if (q8) 8 else 4;
+        const grid = if (many) many_blocks else (if (wide) 0 else norm_blocks) + rows_down_blocks + rows_up_blocks;
         // A layer's FFN mixer starts beside its token mixer, whose blocks may
         // not all have drawn their tickets yet: the two count in different words.
         const own_tickets = mixer == .attn;
@@ -2228,28 +2322,83 @@ pub const State = struct {
                 .p_blocks = rows_down_blocks,
                 .ticket_base = if (wide) fwd.chainInject() else if (own_tickets) fwd.chainTicketsEarly(grid) else fwd.chainTickets(grid),
                 .norm_target = fwd.chainTarget(norm_blocks),
-                .done_target = fwd.chainTarget(rows_down_blocks),
+                .done_target = fwd.chainTarget(down_counts),
                 .signal = @as(u32, if (own_tickets) 3 else 1) | if (wide) wide_flags else 0,
             },
             .x_target = at.target,
             .streams_target = if (at.early) fwd.chain_streams else at.target,
         };
-        const pipes = if (tensors.down.info.type_ == .q8_0) &self.pipes.rows_mixer_q8 else &self.pipes.rows_mixer_bf16;
-        fwd.rowsDispatch(cmd, rowsPipe(pipes, p.T), grid, &.{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf }, &push, @sizeOf(RowsMixerPush), at.early);
+        const pipes = if (q8) &self.pipes.rows_mixer_q8 else &self.pipes.rows_mixer_bf16;
+        const bufs = [_]*const CudaBuffer{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf, &fwd.many_parts };
+        fwd.rowsDispatch(cmd, rowsPipe(pipes, p.T), .{ grid, if (many) many_threads else 256 }, if (many) &bufs else bufs[0 .. bufs.len - 1], &push, @sizeOf(RowsMixerPush), at.early);
         // The up mix, and up to four rows the block that wrote the inject values.
-        self.liveUpMix(fwd, cmd, out, if (wide) rows_up_blocks else rows_up_blocks + 1);
+        self.liveUpMix(fwd, cmd, out, if (many) many_mixer_counts else if (wide) rows_up_blocks else rows_up_blocks + 1);
     }
 
-    /// Whether a mixer of `T` = 2..8 rows takes the B-token kernels
-    /// fusedNormDownUpTok mirrors: ROCm, not under capture, the up mix
-    /// as qwen4_hc_up_mix_tok<T>_tr (hc 4, rank 256, Q8_0 or BF16 up
-    /// weights), and a down projection that ForwardCuda.projDispatch runs
-    /// as dmmv_q8_0_btok<T>_tr at 64 threads (fewer than 2048 rows) or as
-    /// dmmv_bf16_btok<T>_tr at 256 threads on its vector path.
+    /// The same launch of a verify on qwen4_resident_rows.cu's kernels
+    /// (ForwardCuda.residentRows).
+    fn residentMixer(self: *const State, fwd: anytype, cmd: *command.CudaCommand, sc: *Scratch, p: PendingCombine, tensors: MixerTensors, stride: u32, out: *const CudaBuffer, acc: *const CudaBuffer) void {
+        const at = fwd.rowsTarget(p.hidden);
+        // An attention layer's projections are none of these kernels.
+        const last = p.next.mixer == .attn and fwd.layer_is_attn[p.next.L];
+        const push = RowsMixerPush{
+            .p = .{
+                .c = p.push,
+                .d = .{ .M = stride, .K = self.layout.hc * self.n },
+                .u = .{ .n = self.n, .hc = 4, .rank = 256, .stride = stride, .wtype = @intFromBool(tensors.up.info.type_ == .bf16) },
+                .p_blocks = resident_blocks,
+                .ticket_base = fwd.chainInject(),
+                .norm_target = fwd.chainTarget(resident_blocks),
+                // One block of each group of eight adds up the projection's sums.
+                .done_target = fwd.chainTarget(resident_blocks / 8),
+                .signal = p.T << 8 | if (last) resident_last else 0,
+            },
+            .x_target = at.target,
+            .streams_target = if (at.early) fwd.chain_streams else at.target,
+        };
+        const pipes = if (tensors.down.info.type_ == .q8_0) &self.pipes.resident_mixer_q8 else &self.pipes.resident_mixer_bf16;
+        const bufs = [_]*const CudaBuffer{ &sc.res, p.hidden, &sc.lo, &tensors.norm.gpu_buffer, &sc.xn, &tensors.down.gpu_buffer, &tensors.up.gpu_buffer, out, acc, &fwd.chain_buf, &fwd.resident_parts };
+        fwd.rowsDispatch(cmd, residentPipe(pipes, p.T), .{ resident_blocks, resident_threads }, &bufs, &push, @sizeOf(RowsMixerPush), at.early);
+        self.liveUpMix(fwd, cmd, out, resident_blocks);
+    }
+
+    /// Whether the mixer after layer `L`'s FFN is the next layer's and adds that
+    /// block's output to the streams itself (combineDispatch).
+    pub fn mixesAfterFfn(self: *const State, layer_major: bool, L: u32) bool {
+        return !layer_major and L + 1 < self.n_layers and !self.isPleLayer(L + 1);
+    }
+
+    /// Whether a mixer of `T` rows takes the B-token kernels fusedNormDownUpTok
+    /// mirrors: ROCm, not under capture, for two to eight rows or, where the
+    /// pass may have more, as qwen4_many_rows.cu's.
     fn normDownUpTokFusible(self: *const State, fwd: anytype, tensors: MixerTensors, T: u32, stride: u32) bool {
-        if (!is_rocm or !fwd.use_hc_norm_down_up_tok or fwd.capturing or !self.fused_up_mix) return false;
-        if (T < 2 or T > norm_down_up_tok_max or T > up_mix_max_t or !envOn("ZINC_QWEN4_UP_MIX_TOK") or !btokTrOn()) return false;
-        if (self.layout.hc != 4 or self.layout.hc_rank != 256 or !fwd.use_spec_btok) return false;
+        if (!is_rocm or fwd.capturing or !fwd.use_spec_btok or T < 2) return false;
+        if (T > @min(norm_down_up_tok_max, up_mix_max_t) and !(fwd.rowsKernels(T) and self.manyRowsMixer(tensors))) return false;
+        return self.tokMixer(fwd, tensors, stride);
+    }
+
+    /// Whether qwen4_many_rows.cu's mixer kernels take this mixer, if tokMixer holds.
+    fn manyRowsMixer(self: *const State, tensors: MixerTensors) bool {
+        return self.mixerFitsRegisters() and tensors.up.info.type_ == tensors.down.info.type_;
+    }
+
+    /// Whether every layer's mixers can run on qwen4_many_rows.cu's kernels.
+    pub fn takesManyRows(self: *const State, fwd: anytype) bool {
+        for (0..self.n_layers) |L| for ([_]Mixer{ .attn, .ffn }) |mixer| {
+            const tensors = self.mixerTensors(@intCast(L), mixer);
+            if (!self.manyRowsMixer(tensors) or !self.tokMixer(fwd, tensors, self.layout.hc_rank + self.layout.hc)) return false;
+        };
+        return true;
+    }
+
+    /// The settings, sizes and types that fusedNormDownUpTok's kernels take: the up
+    /// mix as qwen4_hc_up_mix_tok<T>_tr (hc 4, rank 256, Q8_0 or BF16 up weights),
+    /// and a down projection that ForwardCuda.projDispatch runs as
+    /// dmmv_q8_0_btok<T>_tr at 64 threads (fewer than 2048 rows) or as
+    /// dmmv_bf16_btok<T>_tr at 256 threads on its vector path.
+    fn tokMixer(self: *const State, fwd: anytype, tensors: MixerTensors, stride: u32) bool {
+        if (!fwd.use_hc_norm_down_up_tok or !self.fused_up_mix or !envOn("ZINC_QWEN4_UP_MIX_TOK") or !btokTrOn()) return false;
+        if (self.layout.hc != 4 or self.layout.hc_rank != 256) return false;
         if (tensors.up.info.type_ != .q8_0 and tensors.up.info.type_ != .bf16) return false;
         const hn = self.layout.hc * self.n;
         return switch (tensors.down.info.type_) {
@@ -2508,7 +2657,7 @@ pub const State = struct {
         // The decoder's last layer and the MTP block feed head mixers.
         const next: ?MixerRef = if (!self.fused_combine) null else if (sc.last) |l| switch (l.mixer) {
             .attn => MixerRef{ .L = l.L, .mixer = .ffn },
-            .ffn => if (!sc.layer_major and l.L + 1 < self.n_layers and !self.isPleLayer(l.L + 1)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
+            .ffn => if (self.mixesAfterFfn(sc.layer_major, l.L)) MixerRef{ .L = l.L + 1, .mixer = .attn } else null,
             .head, .nextn_head => null,
         } else null;
         sc.last = null;
@@ -2589,7 +2738,7 @@ pub const State = struct {
         return if (floats * f4 <= sc.gate.size) &sc.gate else null;
     }
 
-    fn mixerTensors(self: *const State, L: u32, mixer: Mixer) MixerTensors {
+    pub fn mixerTensors(self: *const State, L: u32, mixer: Mixer) MixerTensors {
         return switch (mixer) {
             .attn => self.mixers[2 * L],
             .ffn => self.mixers[2 * L + 1],

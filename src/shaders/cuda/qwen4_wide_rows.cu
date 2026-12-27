@@ -189,8 +189,8 @@ struct Norm {
     float w0, w1, w2, w3, w4, w5, w6, w7, r0, r1, r2, r3, r4, r5, r6, r7;
     __device__ __forceinline__ void weights(const float* w) { w0 = w[0]; w1 = w[256]; w2 = w[512]; w3 = w[768]; w4 = w[1024]; w5 = w[1280]; w6 = w[1536]; w7 = w[1792]; }
     __device__ __forceinline__ void stream(const float* r) { r0 = r[0]; r1 = r[256]; r2 = r[512]; r3 = r[768]; r4 = r[1024]; r5 = r[1280]; r6 = r[1536]; r7 = r[1792]; }
-    __device__ __forceinline__ void run(float (&parts)[32], float* res, const float* out, float* xn, float inject, float eps) const {
-        const unsigned lane = threadIdx.x & 31u, wid = threadIdx.x >> 5;
+    __device__ __forceinline__ void run(float (&parts)[32], unsigned wid, float* res, const float* out, float* xn, float inject, float eps) const {
+        const unsigned lane = threadIdx.x & 31u;
         const float w[8] = {w0, w1, w2, w3, w4, w5, w6, w7}, scale = (1.0f / (1.0f + expf(-inject))) * 2.0f;
         float r[8] = {r0, r1, r2, r3, r4, r5, r6, r7}, o[8], ss[4];
 #pragma unroll
@@ -394,7 +394,7 @@ __device__ __forceinline__ void mixer(float* res, const float* hid, float* lo, c
         zinc_chain_wait(chain + 1, pc.ticket_base);
         const float inject = lo[(size_t)held(t, rows) * pc.c.stride + 256u + s];
         zinc_chain_wait(chain, px.x_target);
-        if (t < rows) n.run(mem.parts, res + at, hid + t * 2048u + me, xn + at, inject, pc.c.eps);
+        if (t < rows) n.run(mem.parts, me >> 5, res + at, hid + t * 2048u + me, xn + at, inject, pc.c.eps);
         zinc_chain_signal(chain);
     };
     const auto down = [&](unsigned q, bool inject, const auto& before) __attribute__((always_inline)) {

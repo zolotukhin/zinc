@@ -65,7 +65,7 @@ typedef struct {
     unsigned head_dim, n_heads, n_kv_heads, seq_len, attn_scale_bits, sink_offset, chunk, splits;
     unsigned row_block_keys, row_max_splits, row0, list_stride;
 } SplitPush;
-enum { ROWS_MAX = 8 };
+enum { ROWS_MAX = 16 };
 typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX], shift[ROWS_MAX]; } Rows;
 typedef struct { KeyPush key; QPush q; ScorePush score; SelectPush sel; unsigned raw_stride, pooled_stride; Rows t; } QsaRowsPush;
 typedef struct { SplitPush a; unsigned kv_stride; Rows t; } SplitRowsPush;

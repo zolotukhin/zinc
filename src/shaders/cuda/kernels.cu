@@ -3190,6 +3190,7 @@ enum {
 #define ZINC_LMQ2_Z 8.5f
 #define ZINC_LMQ2_KEEP 1u   // LmQ2Push.flags: pass 1 stores the scores too
 #define ZINC_LMQ2_CHAIN 2u  // the launch starts early and waits for `target`
+#define ZINC_LMQ2_SCORES 4u // pass 1 leaves nothing but the scores: no bounds, no threshold
 struct LmQ2Push { unsigned V, T, flags, target, rows; };  // rows: the copy's, V or more
 // One token's input: 2048 signed bytes; for each block sum v q, 2 sum q, sum
 // q^2 and sum (3/2 + v2) q over its bytes q (v2 the second layer's dither).
@@ -3372,7 +3373,7 @@ __device__ __forceinline__ void zinc_lmq2_pass1(const unsigned* __restrict__ cod
     __shared__ unsigned bi[8][TMAX];
     const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5;
     const unsigned g = blockIdx.x * 8u + __builtin_amdgcn_readfirstlane(wid), row = g * 32u + lane;
-    const bool live = g * 32u < pc.V, chained = (pc.flags & ZINC_LMQ2_CHAIN) != 0u;
+    const bool live = g * 32u < pc.V, chained = (pc.flags & ZINC_LMQ2_CHAIN) != 0u, bounds = (pc.flags & ZINC_LMQ2_SCORES) == 0u;
     const unsigned* grp = codes + (size_t)(live ? g : 0u) * ZINC_LMQ2_GROUP;
     const uint4* cp = (const uint4*)(grp + ZINC_LMQ2_HEAD) + lane;
     const uint4* hp = (const uint4*)(grp + 64u) + lane;
@@ -3444,7 +3445,7 @@ __device__ __forceinline__ void zinc_lmq2_pass1(const unsigned* __restrict__ cod
             const float scale = xs[t].scale, a = (acc[t] - xs[t].m127) * (unit * scale);
             const float dev = (ZINC_LMQ2_Z * 0.2886752f * 1.005f) * scale * sqrtf(var[t]);
             const float bound = fmaf(unit, dev + xs[t].slack_u, norm * xs[t].slack_w);
-            U[(size_t)t * pc.V + row] = a + fmaf(bound, 1.0001f, fmaf(fabsf(a), 1e-6f, 1e-30f));
+            if (bounds) U[(size_t)t * pc.V + row] = a + fmaf(bound, 1.0001f, fmaf(fabsf(a), 1e-6f, 1e-30f));
             if ((pc.flags & ZINC_LMQ2_KEEP) != 0u) A[(size_t)t * pc.V + row] = a;
             best = a > -3.4e38f ? a : -3.4e38f;
         }
@@ -3471,10 +3472,10 @@ __device__ __forceinline__ void zinc_lmq2_pass1(const unsigned* __restrict__ cod
                 best = bv[w][tid];
                 bidx = bi[w][tid];
             }
-        if (best > -3.4e38f) atomicMax(keys + tid, zinc_lmq4_key(best, bidx));
+        if (best > -3.4e38f && bounds) atomicMax(keys + tid, zinc_lmq4_key(best, bidx));
     }
     if (!zinc_last_block(done)) return;
-    if (wid < pc.T) {
+    if (wid < pc.T && bounds) {
         const unsigned long long key = atomicMax(keys + wid, 0ull);
         const unsigned win = 0xFFFFFFFFu - (unsigned)(key & 0xFFFFFFFFull);
         unsigned K = ZINC_LMQ2_K;  // hidden from the compiler, which would unroll the sums into more registers than the scan needs
@@ -3498,6 +3499,193 @@ ZINC_LMQ2_PASS1(lmq2_pass1_t2, 2, 8, 16, 16)
 ZINC_LMQ2_PASS1(lmq2_pass1_t3, 3, 8, 16, 16)
 ZINC_LMQ2_PASS1(lmq2_pass1_t4, 4, 8, 16, 16)
 ZINC_LMQ2_PASS1(lmq2_pass1_t8, 8, 8, 8, 12)
+
+// Pass 1 for up to 16 N rows of x, on the integer matrix instruction: one read
+// of the copy serves them all. A score is the same sum of whole numbers, D
+// (code . q), here taken exactly, plus the same small terms. The slack in the
+// inputs covers the roundings of those, 64 of at most (169 x 4 + 127 x 16)
+// sqrt(32) |q|_2 half steps and three of the whole score, 0.04 of the 0.15. So
+// U is as good a bound as zinc_lmq2_pass1's, though not the same words; what
+// follows takes the exact logits of the rows that reach the threshold, and
+// gives the same ones. grid = ceil(V / 512), block = 512.
+//
+// The instruction multiplies sixteen rows of q by sixteen columns of codes,
+// sixteen weights at a time. Lane l of a wave has row l & 15 of q, bytes 8 (l >>
+// 4) .. + 7 of the sixteen, and in the second operand row l & 15 of either half
+// of the group's 32 head rows; element (t, r) of the product is in lane 16 (t >>
+// 3) + r, register t & 7.
+typedef float ZincFloats4 __attribute__((ext_vector_type(4)));
+typedef __attribute__((__vector_size__(8))) int ZincWords2;
+typedef __attribute__((__vector_size__(32))) int ZincWords8;
+__device__ __forceinline__ unsigned zinc_other_half(unsigned v) {
+    return __builtin_amdgcn_permlanex16(0u, v, 0x76543210u, 0xfedcba98u, true, false);
+}
+enum { ZINC_SCAN_THREADS = 512, ZINC_SCAN_WAVES = ZINC_SCAN_THREADS / 32 };
+template <unsigned N> union ZincScan {
+    uint4 x[N][2 * ZINC_LMQ2_KB][32];  // for each half a block of weights, a lane's words of the first operand, twice
+    struct { float best[ZINC_SCAN_WAVES][16 * N]; unsigned row[ZINC_SCAN_WAVES][16 * N]; } top;
+};
+template <unsigned N>
+__device__ __forceinline__ void zinc_lmq2_scan(ZincScan<N>& mem, const unsigned* codes, const LmQ2Input* xq, const float* x, const unsigned char* q8,
+                                               float* U, float* A, unsigned long long* keys, unsigned* done, float* thr, unsigned* chain, const LmQ2Push& pc) {
+    enum { T = 16 * N, AHEAD = N == 1 ? 8 : 4 };
+    typedef const __attribute__((address_space(4))) LmQ2Input* Input;
+    typedef const __attribute__((address_space(4))) ZincFloats4* Sums;
+    const unsigned tid = threadIdx.x, lane = tid & 31u, wid = tid >> 5, half = lane >> 4;
+    const unsigned g = blockIdx.x * ZINC_SCAN_WAVES + __builtin_amdgcn_readfirstlane(wid), row = g * 32u + lane;
+    const bool live = g * 32u < pc.V, chained = (pc.flags & ZINC_LMQ2_CHAIN) != 0u, bounds = (pc.flags & ZINC_LMQ2_SCORES) == 0u;
+    const unsigned* grp = codes + (size_t)(live ? g : 0u) * ZINC_LMQ2_GROUP;
+    const uint4* cp = (const uint4*)(grp + ZINC_LMQ2_HEAD) + lane;
+    const uint4* hp = (const uint4*)(grp + 64u) + lane;
+    const float unit = __uint_as_float(grp[lane]), norm = __uint_as_float(grp[32u + lane]);
+    uint4 next = hp[0], c[AHEAD];
+#pragma unroll
+    for (unsigned i = 0; i < AHEAD; ++i) c[i] = cp[i * 32u];
+    if (chained) zinc_chain_wait(chain, pc.target);
+    const LmQ2Input* in = zinc_after_wait(xq);
+#pragma unroll
+    for (unsigned k = 0; k < 4u * N; ++k) {
+        const unsigned at = k * ZINC_SCAN_THREADS + tid, part = at >> 5 & 63u;
+        const unsigned* w = in[(at >> 11) * 16u + (lane & 15u)].x + 8u * part + 2u * half;
+        mem.x[at >> 11][part][lane] = make_uint4(w[0], w[1], w[4], w[5]);
+    }
+    __syncthreads();
+    Input xs = (Input)xq;
+    asm volatile("" : "+s"(xs));
+    int whole[N][2][8];  // [][r]: head rows 16 r + (lane & 15)
+    float acc[T], var[T];
+    memset(whole, 0, sizeof whole);
+#pragma unroll
+    for (unsigned t = 0; t < T; ++t) acc[t] = var[t] = 0.0f;
+    for (unsigned b0 = 0; b0 < ZINC_LMQ2_KB && live; b0 += 8u) {
+        const unsigned h4[4] = {next.x, next.y, next.z, next.w};
+        if (b0 + 8u < ZINC_LMQ2_KB) next = hp[(b0 + 8u) * 4u];
+#pragma unroll
+        for (unsigned j = 0; j < 8u; ++j) {
+            const unsigned b = b0 + j, at = j % AHEAD, hw = h4[j >> 1] >> (16u * (j & 1u));
+            const unsigned own_step = hw & 0xffu, far_step = zinc_other_half(own_step);
+            const int step[2] = {(int)(half ? far_step : own_step), (int)(half ? own_step : far_step)};
+            unsigned cw[4] = {c[at].x, c[at].y, c[at].z, c[at].w}, l = lane;
+            asm volatile("" : "+v"(cw[0]), "+v"(cw[1]), "+v"(cw[2]), "+v"(cw[3]), "+v"(l));  // one block of weights after the other
+            ZincWords8 dot[N][2];
+#pragma unroll
+            for (unsigned p = 0; p < 2u; ++p) {
+                uint4 q[N];
+#pragma unroll
+                for (unsigned n = 0; n < N; ++n) q[n] = mem.x[n][2u * b + p][l];
+#pragma unroll
+                for (unsigned k = 0; k < 2u; ++k) {
+                    const unsigned own = cw[2u * p + k], far = zinc_other_half(own);
+#pragma unroll
+                    for (unsigned r = 0; r < 2u; ++r) {
+                        const unsigned w = (r == half ? own : far) >> (4u * half);
+                        const ZincWords2 code = {(int)(w & 0x03030303u), (int)(w >> 2 & 0x03030303u)};
+#pragma unroll
+                        for (unsigned n = 0; n < N; ++n) {
+                            const ZincWords2 v = k ? ZincWords2{(int)q[n].z, (int)q[n].w} : ZincWords2{(int)q[n].x, (int)q[n].y};
+                            const ZincWords8 none = {};
+                            dot[n][r] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, v, false, code, (p | k) != 0u ? dot[n][r] : none, false);
+                        }
+                    }
+                }
+            }
+            if (b + AHEAD < ZINC_LMQ2_KB) c[at] = cp[(b + AHEAD) * 32u];
+#pragma unroll
+            for (unsigned n = 0; n < N; ++n)
+#pragma unroll
+                for (unsigned r = 0; r < 2u; ++r)
+#pragma unroll
+                    for (unsigned i = 0; i < 8u; ++i) {
+                        whole[n][r][i] += __mul24(step[r], dot[n][r][i]);
+                        asm volatile("" : "+v"(whole[n][r][i]));
+                    }
+            // D (sum q (code - v)) + (m - 127) 2 sum q, the first part of it above.
+            const float D = (float)own_step, m = (float)(hw >> 8 & 0xffu) - 127.0f, DD = D * D;
+#pragma unroll
+            for (unsigned t0 = 0; t0 < T; t0 += 8u) {  // the scalar registers have room for eight rows' sums
+                ZincFloats4 s[8];
+                asm volatile("" : "+s"(xs));
+#pragma unroll
+                for (unsigned t = 0; t < 8u; ++t) s[t] = *(Sums)xs[t0 + t].block[b];
+#pragma unroll
+                for (unsigned t = 0; t < 8u; ++t) {
+                    acc[t0 + t] = fmaf(-D, s[t].x, fmaf(m, s[t].y, acc[t0 + t]));
+                    var[t0 + t] = fmaf(DD, s[t].z, var[t0 + t]);
+                }
+#pragma unroll
+                for (unsigned t = 0; t < 8u; ++t) asm volatile("" : "+v"(acc[t0 + t]), "+v"(var[t0 + t]));
+            }
+        }
+    }
+    __syncthreads();  // the best rows take x's place
+#pragma unroll
+    for (unsigned t = 0; t < T; ++t) {
+        // Head row `row` of token t: this lane has it, or lane ^ 16.
+        const unsigned n = t >> 4, i = t & 7u, far = zinc_other_half((unsigned)whole[n][half ? 0 : 1][i]);
+        const int sum = (t >> 3 & 1u) == half ? whole[n][half ? 1 : 0][i] : (int)far;
+        float best = -3.4e38f;
+        unsigned bidx = row;
+        if (live && row < pc.V && t < pc.T) {
+            const float scale = xs[t].scale, a = ((float)sum + acc[t]) * (unit * scale);
+            const float dev = (ZINC_LMQ2_Z * 0.2886752f * 1.005f) * scale * sqrtf(var[t]);
+            const float bound = fmaf(unit, dev + xs[t].slack_u, norm * xs[t].slack_w);
+            if (bounds) U[(size_t)t * pc.V + row] = a + fmaf(bound, 1.0001f, fmaf(fabsf(a), 1e-6f, 1e-30f));
+            if ((pc.flags & ZINC_LMQ2_KEEP) != 0u) A[(size_t)t * pc.V + row] = a;
+            best = a > -3.4e38f ? a : -3.4e38f;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = zinc_shfl_xor(best, o);
+            const unsigned oi = zinc_shfl_xor(bidx, o);
+            if (ov > best || (ov == best && oi < bidx)) best = ov, bidx = oi;
+        }
+        if (lane == 0u) mem.top.best[wid][t] = best, mem.top.row[wid][t] = bidx;
+    }
+    __syncthreads();
+    if (tid < pc.T) {
+        float best = mem.top.best[0][tid];
+        unsigned bidx = mem.top.row[0][tid];
+        for (unsigned w = 1; w < ZINC_SCAN_WAVES; ++w) {
+            const float b = mem.top.best[w][tid];
+            const unsigned r = mem.top.row[w][tid];
+            if (b > best || (b == best && r < bidx)) best = b, bidx = r;
+        }
+        if (best > -3.4e38f && bounds) atomicMax(keys + tid, zinc_lmq4_key(best, bidx));
+    }
+    // zinc_last_block, whose own word of shared memory would not fit beside 64 KB.
+    __syncthreads();
+    if (tid == 0u) {
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+        mem.top.row[0][0] = atomicAdd(done, 1u);
+        if (mem.top.row[0][0] == gridDim.x - 1u) {
+            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+            *done = 0u;
+        }
+    }
+    __syncthreads();
+    if (mem.top.row[0][0] != gridDim.x - 1u) return;
+    for (unsigned t = wid; t < pc.T && bounds; t += ZINC_SCAN_WAVES) {
+        const unsigned long long key = atomicMax(keys + t, 0ull);
+        const unsigned win = 0xFFFFFFFFu - (unsigned)(key & 0xFFFFFFFFull);
+        unsigned K = ZINC_LMQ2_K;  // as in zinc_lmq2_pass1
+        asm volatile("" : "+s"(K));
+        const float M = zinc_lmq4_exact(q8, x + (size_t)t * ZINC_LMQ2_K, win < pc.V ? win : 0u, K, lane);
+        if (lane == 0u) {
+            thr[t * 4u] = M;
+            keys[t] = 0ull;
+        }
+    }
+    if (chained) zinc_chain_signal(chain);
+}
+#define ZINC_LMQ2_SCAN(NAME, N)                                                                                                            \
+    extern "C" __global__ __launch_bounds__(512) __attribute__((amdgpu_waves_per_eu(8))) void NAME(                                        \
+        const unsigned* codes, const LmQ2Input* xq, const float* x, const unsigned char* q8, float* U, float* A, unsigned long long* keys, \
+        unsigned* done, float* thr, unsigned* chain, LmQ2Push pc) {                                                                        \
+        __shared__ ZincScan<N> mem;                                                                                                        \
+        zinc_lmq2_scan<N>(mem, codes, xq, x, q8, U, A, keys, done, thr, chain, pc);                                                        \
+    }
+ZINC_LMQ2_SCAN(lmq2_pass1_t16, 1)
+ZINC_LMQ2_SCAN(lmq2_pass1_t32, 2)
 
 // Pass 2: the exact logits of the rows whose U reaches thr and stays there with
 // the second layer, and from them each token's argmax (ties to the lower row,
@@ -5699,7 +5887,7 @@ extern "C" __global__ void attention_split_combine_gate_ahead(const float* part,
 // unchanged; the rows' slots may repeat, since nothing here writes the cache.
 // shift[i] is what the row's rotary position is ahead of its place pos[i] in
 // the cache, modulo 2^32 (ZincTurnText); only kernels that rotate read it.
-#define ZINC_SLOT_ROWS_MAX 8u
+#define ZINC_SLOT_ROWS_MAX 16u
 struct ZincSlotRows {
     unsigned n;
     unsigned row[ZINC_SLOT_ROWS_MAX], slot[ZINC_SLOT_ROWS_MAX], pos[ZINC_SLOT_ROWS_MAX], shift[ZINC_SLOT_ROWS_MAX];

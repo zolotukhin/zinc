@@ -188,7 +188,8 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | ROCm/CUDA inference                 | `src/compute/forward_cuda.zig`, `src/compute/forward_cuda_gemma.zig`, `src/compute/forward_inkling.zig` (ROCm Inkling) |
 | Qwen4 (`qwen4exp`) metadata and PLE | `src/model/qwen4.zig`; the block drafter's file: `src/model/qwen4_drafter_file.zig`                                    |
 | Qwen4 hyper-connections, PLE, QSA   | `src/compute/qwen4_cuda.zig` (state owned by `forward_cuda.zig`)                                                       |
-| Qwen4 layers of 2-8 rows (ROCm)     | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8); `rowsKernels` (`forward_cuda.zig`), `rowsMixer` (`qwen4_cuda.zig`)  |
+| Qwen4 layers of 2-16 rows (ROCm)    | `qwen4_rows.cu` (2-4), `qwen4_wide_rows.cu` (5-8), `qwen4_many_rows.cu` (9-16); `rowsKernels` (`forward_cuda.zig`)     |
+| The same, 32 processors or more     | `qwen4_resident_rows.cu` (2-8 rows, one block a processor); `residentRows` (`forward_cuda.zig`)                        |
 | Qwen4 block drafter (ROCm)          | `src/compute/qwen4_dflash.zig`, `qwen4_draft_count.zig`, `qwen4_dflash.cu`; `slotBlockCycle` (`forward_cuda.zig`)      |
 | Muse Glimmer packed engine (ROCm)   | `src/compute/forward_glimmer.zig`, `glimmer_rows.zig`, `glimmer.cu`; [guide](ROCM_GLIMMER.md)                          |
 | Glimmer block drafter and trees     | `src/compute/glimmer_drafter.zig`, `src/compute/draft_tree.zig`, `glimmer_draft_*` kernels in `glimmer.cu`             |
@@ -266,6 +267,7 @@ dense FFN, and MoE branches live in the active backend's forward implementation.
 | Qwen4 QSA indexer beside the projections against the order before | `tools/validate_rocm_qsa_early.c`                                                     |
 | The LM head's 2-bit and 4-bit copies against the full head        | `tools/validate_rocm_lm_head.c`                                                       |
 | Qwen4 layers of 2-8 rows against the plain launches in order      | `tools/validate_rocm_qwen4_rows.c`                                                    |
+| Qwen4 layers of 9-16 rows against the plain launches in halves    | `tools/validate_rocm_qwen4_many_rows.c`                                               |
 | Qwen4 hc up/mix kernels against a reference, decode and verify    | `tools/validate_rocm_hc_up_mix.c`                                                     |
 | Qwen4 prefill GEMM table: survey and generator                    | `tools/rocm_lt_gemm_survey.cpp`, `tools/rocm_lt_gemm_table.py`                        |
 | Qwen4 prefill GEMM table at every token count, vs hipBLAS         | `tools/validate_rocm_lt_gemm.c`                                                       |

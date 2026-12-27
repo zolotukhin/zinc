@@ -35,7 +35,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { ROWS_MAX = 8, Q8_BLOCK = 36 };
+enum { ROWS_MAX = 16, Q8_BLOCK = 36 };
 typedef struct { unsigned n, row[ROWS_MAX], slot[ROWS_MAX], pos[ROWS_MAX], shift[ROWS_MAX]; } Rows;
 typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position, kv_offset; } QkvPush;
 typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position, shift; } QkvQ8Push;
