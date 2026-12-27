@@ -317,36 +317,36 @@ export const topicHubs: TopicHub[] = [
     description: 'Run Inkling 2 Mini Q4_0 on the AMD Radeon RX 9070 XT or Radeon AI PRO R9700. Compare prefill, decode, DSpark, and measured context limits.',
     keywords: 'Inkling 2 Mini, Inkling 2 Mini AMD, Inkling 2 Mini RX 9070 XT, Inkling 2 Mini R9700, Inkling 2 Mini GGUF, Inkling 2 Mini ROCm, Inkling 2 Mini Vulkan, Inkling 2 Mini DSpark',
     summary: 'Run Thinking Machines Lab’s Inkling 2 Mini on AMD RDNA4. See prefill and decode rates with DSpark drafting off and on, plus context tests on the 16 GB RX 9070 XT and 32 GB Radeon AI PRO R9700.',
-    updated: '2026-12-25',
-    practicalAnswer: 'Install the ZINC 0.2.0 HIP / ROCm archive for Linux and pull the managed model inkling-2-mini-q4-0. Start with one request slot and a 4,096-token context on either card. ROCm, the AMD backend, also had the fastest measured ZINC decode.',
+    updated: '2026-12-27',
+    practicalAnswer: 'Install the current ZINC release for Linux with HIP / ROCm, the AMD backend, and pull the managed model inkling-2-mini-q4-0. Leave the context at its default, which since 0.6.0 is 24,576 tokens on the 16 GB RX 9070 XT and 262,144 on the 32 GB Radeon AI PRO R9700.',
     bestUse: 'Start here to choose a context budget, run the pinned GGUF, or decide whether DSpark drafting helps on your card.',
     status: [
-      { label: 'Radeon RX 9070 XT', detail: 'The 16 GB card ran the 13.9 GiB Q4_0 checkpoint and a Q8_0 DSpark drafter at a 4,096-token context. A separate DSpark memory probe left 271 MiB free.' },
-      { label: 'Radeon AI PRO R9700', detail: 'The 32 GB card recovered all three planted codes from a 62,591-token prompt in a 65,536-token window. Prefill took about 255 seconds.' },
+      { label: 'Radeon RX 9070 XT', detail: 'The 16 GB card holds the 13.9 GiB Q4_0 checkpoint with a 24,576-token context and found all three passphrases in a 19,221-token prompt. With the Q8_0 DSpark drafter beside it the context is 4,096 tokens.' },
+      { label: 'Radeon AI PRO R9700', detail: 'The 32 GB card recalled all three passphrases from a 258,000-token prompt at its default context. It reads 131,072 tokens in 105 seconds with 0.6.0.' },
     ],
     actionPlan: [
-      { label: 'Install ZINC with Inkling support', detail: 'Install the 0.2.0 HIP / ROCm archive using the AMD setup guide, then pull the checksum-pinned GGUF.' },
-      { label: 'Start with a 4K window', detail: 'Use one request slot and verify a complete response before increasing context or trying the experimental DSpark path.' },
+      { label: 'Install ZINC with Inkling support', detail: 'Install the current HIP / ROCm archive using the AMD setup guide, then pull the checksum-pinned GGUF.' },
+      { label: 'Start at the default context', detail: 'ZINC fits it to the card. Verify a complete response before trying the optional DSpark drafter.' },
     ],
     checklist: [
       { label: 'Match the weights', detail: 'Use the pinned Q4_0 target GGUF, and the same Q8_0 drafter in every DSpark run you compare.' },
       { label: 'Record draft settings', detail: 'The tuned RX 9070 XT run used five fixed drafts. The R9700 used adaptive depth up to seven.' },
     ],
     measurements: [
-      { label: 'RX 9070 XT at 4K', detail: inklingSpeed('rdna-rx9070xt-rocm') },
-      { label: 'R9700 at 4K', detail: inklingSpeed('rdna-rocm') },
-      { label: 'Every workload', detail: 'The benchmark page lists both cards on four workloads with drafting off and on, with the commit, date and samples of each run.' },
+      { label: 'RX 9070 XT', detail: inklingSpeed('rdna-rx9070xt-rocm') },
+      { label: 'R9700', detail: inklingSpeed('rdna-rocm') },
+      { label: 'Every workload', detail: 'The benchmark page lists both cards on four workloads, with the commit, date and samples of each run.' },
     ],
     articleIdeas: [
-      { label: 'Compare the cards', detail: 'Use the full benchmark table to compare the same 4,096-token setup before looking at the R9700’s separate long-context runs.' },
+      { label: 'Compare the cards', detail: 'The full benchmark table has the same four prompts for both cards, each at its default context. The R9700’s long-context runs are separate.' },
     ],
     pitfalls: [
-      { label: 'Configured window versus prompt length', detail: 'The largest R9700 window that loaded was 401,408 tokens. The prompt in that run was 3,167 tokens. The successful long recall test used 62,591 input tokens.' },
-      { label: 'Long-context recall varies by prompt', detail: 'A separate 64,870-token filler prompt recovered zero of the three codes. The long prompts used raw completions because the prototype’s chat formatter reached its buffer limit.' },
+      { label: 'Configured window versus prompt length', detail: 'The largest R9700 window that loaded in an early build was 401,408 tokens. The longest prompt whose recall was tested has 258,000.' },
+      { label: 'Long-context recall varies by prompt', detail: 'In a first test a 64,870-token filler prompt recovered zero of three codes, while a 62,591-token one recovered all of them.' },
     ],
     whatMatters: [
       'Inkling stores 24 layers and runs the middle 12 three times, for 48 layer visits per generated token.',
-      'The published speeds use one pinned GGUF, fixed prompt and output budgets, one request slot, and medians from three runs after a warmup.',
+      'The published ROCm speeds use one pinned GGUF, fixed prompt and output budgets, one request slot, and medians of nine runs after a warmup.',
     ],
     readNext: [
       {
@@ -362,9 +362,9 @@ export const topicHubs: TopicHub[] = [
     ],
     related: ['amd-rdna4-llm-inference', 'qwen3-8-local-inference', 'kv-cache-quantization'],
     faqs: [
-      { question: 'Does Inkling 2 Mini fit on a 16 GB RX 9070 XT?', answer: 'Yes. The 13.9 GiB Q4_0 GGUF ran on the RX 9070 XT at a 4,096-token context, including in a separate test with the DSpark drafter.' },
+      { question: 'Does Inkling 2 Mini fit on a 16 GB RX 9070 XT?', answer: 'Yes. Since ZINC 0.6.0 the 13.9 GiB Q4_0 GGUF runs on the RX 9070 XT with a 24,576-token context, or with 4,096 tokens beside the DSpark drafter.' },
       { question: 'What is the ZINC model ID for Inkling 2 Mini?', answer: 'Use inkling-2-mini-q4-0 for the pinned Q4_0 checkpoint.' },
-      { question: 'How much Inkling 2 Mini context was tested on the R9700?', answer: 'The R9700 recovered all three planted codes with a 62,591-token prompt and a 65,536-token window. It also loaded a separate 401,408-token window with a 3,167-token prompt.' },
+      { question: 'How much Inkling 2 Mini context was tested on the R9700?', answer: 'The R9700 recalled all three passphrases from prompts of up to 258,000 tokens at the default context of 262,144.' },
     ],
   },
   {
