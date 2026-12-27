@@ -384,9 +384,10 @@ cd zinc
 
 ## Contribute
 
-JavaScript tooling needs **Bun 1.4.4 or newer**, pinned in
+JavaScript tooling needs **Bun 1.5.0 or newer**, pinned in
 [`.bun-version`](.bun-version). `bun run format` formats changed files with
-`bun fmt`. Run the tests with:
+`bun fmt`, and `bun run compile:setup` compiles the setup helpers for coding agents to
+programs that need neither Bun nor Node. Run the tests with:
 
 ```bash
 ./scripts/zig.sh build test

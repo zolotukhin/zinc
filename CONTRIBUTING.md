@@ -27,7 +27,7 @@ If you want a good first issue, look for `good first issue` or `help wanted` lab
 Core tools:
 
 - Zig 0.17.1, pinned in `.zig-version` and selected by `scripts/zig.sh`
-- Bun 1.4.4 or newer for tooling, tests, and `bun fmt`
+- Bun 1.5.0 or newer for tooling, tests, `bun fmt` and `bun compile`
 - Python 3 for the initial compiler download and release tooling
 - Backend dependencies from [Getting started](docs/GETTING_STARTED.md) or the [ROCm guide](docs/ROCM.md)
 

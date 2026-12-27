@@ -61,6 +61,35 @@ test('source, release, Nix and every CI compiler setup use the same repository p
   expect(setups).toBeGreaterThan(0);
 });
 
+test('package files, contributor docs and every CI setup use the pinned Bun', () => {
+  const read = (name: string) => readFileSync(join(root, name), 'utf8');
+  const bun = read('.bun-version').trim();
+  for (const name of ['package.json', 'site/package.json']) {
+    const { packageManager, engines } = JSON.parse(read(name));
+    expect([packageManager, engines.bun]).toEqual([`bun@${bun}`, `>=${bun}`]);
+  }
+  for (const name of [
+    'README.md',
+    'CONTRIBUTING.md',
+    'AGENTS.md',
+    'docs/DEVELOPMENT.md',
+    'site/README.md',
+  ]) {
+    const named = [...read(name).matchAll(/\bBun\W+(\d+\.\d+\.\d+)/g)].map((match) => match[1]);
+    expect(new Set(named), name).toEqual(new Set([bun]));
+  }
+  let setups = 0;
+  for (const name of readdirSync(join(root, '.github/workflows'))) {
+    const workflow = Bun.YAML.parse(read(`.github/workflows/${name}`)) as any;
+    for (const step of Object.values(workflow.jobs).flatMap((job: any) => job.steps ?? [])) {
+      if (!step.uses?.startsWith('oven-sh/setup-bun@')) continue;
+      expect(step.with).toEqual({ 'bun-version-file': '.bun-version' });
+      setups++;
+    }
+  }
+  expect(setups).toBeGreaterThan(0);
+});
+
 test('remote compiler defaults follow the pin and retain explicit worker overrides', () => {
   expect(remoteZigToolchainDir('/home/example')).toBe(
     `/home/example/.cache/zinc-toolchains/zig-${version}`,
