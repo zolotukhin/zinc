@@ -1177,12 +1177,16 @@ fn blockBytes(sizes: anytype) usize {
     return sum;
 }
 
+/// `size` bytes of `block`, or an allocation of their own.
+fn blockOrOwn(ctx: ?*shim.CudaCtx, block: ?*buffer.Block, size: usize) !CudaBuffer {
+    return if (block) |b| b.take(size) else buffer.createBuffer(ctx, size);
+}
+
 /// Make the buffers of `sizes`, each in the field of `into` with its name: views
 /// into `block` or, without one, allocations of their own.
 fn makeBuffers(ctx: ?*shim.CudaCtx, into: anytype, sizes: anytype, block: ?*buffer.Block) !void {
     inline for (@typeInfo(@TypeOf(sizes)).@"struct".field_names) |name| {
-        const size: usize = @field(sizes, name);
-        @field(into, name) = if (block) |b| try b.take(size) else try buffer.createBuffer(ctx, size);
+        @field(into, name) = try blockOrOwn(ctx, block, @field(sizes, name));
     }
 }
 
@@ -2079,6 +2083,8 @@ const Q4SlotRings = struct {
     /// drafts (pleQ4Rows), and one slot's part of it.
     ple_before: CudaBuffer = .{ .handle = null, .size = 0 },
     view_ple_before: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
+    /// The memory of `conv` and `vec` (buffer.Block).
+    memory: CudaBuffer = .{ .handle = null, .size = 0 },
 
     fn init(allocator: std.mem.Allocator, ctx: ?*shim.CudaCtx, n: u32, layer_is_attn: []const bool, d: Derived, ple_state_len: u32) !Q4SlotRings {
         const layers = layer_is_attn.len;
@@ -2090,14 +2096,20 @@ const Q4SlotRings = struct {
         self.base = try allocator.alloc(u32, n * layers);
         @memset(self.base, 0);
         self.order = try allocator.alloc(u32, layers);
+        const strides = [2]usize{ @as(usize, slot_rings.conv_rows) * d.conv_channels * @sizeOf(f32), @as(usize, slot_rings.vec_rows) * ssmVecStride(d.n_group) * @sizeOf(f32) };
         var count: u32 = 0;
-        for (layer_is_attn, self.order, 0..) |attn, *order, li| {
+        for (layer_is_attn, self.order) |attn, *order| {
             order.* = count;
-            if (attn) continue;
-            count += 1;
-            try Q4Slots.split(ctx, n, @as(usize, slot_rings.conv_rows) * d.conv_channels * @sizeOf(f32), &self.conv[li], self.view_conv, li, layers);
-            try Q4Slots.split(ctx, n, @as(usize, slot_rings.vec_rows) * ssmVecStride(d.n_group) * @sizeOf(f32), &self.vec[li], self.view_vec, li, layers);
+            count += @intFromBool(!attn);
         }
+        self.memory = try buffer.createBuffer(ctx, count * (buffer.Block.bytes(n * strides[0]) + buffer.Block.bytes(n * strides[1])));
+        var block = buffer.Block{ .memory = self.memory };
+        for (layer_is_attn, 0..) |attn, li| if (!attn) {
+            inline for (.{ &self.conv, &self.vec }, .{ self.view_conv, self.view_vec }, strides) |backing, views, stride| {
+                backing.*[li] = try block.take(n * stride);
+                for (0..n) |slot| views[slot * layers + li] = try buffer.aliasBuffer(&backing.*[li], slot * stride, stride);
+            }
+        };
         return self;
     }
 
@@ -2108,6 +2120,7 @@ const Q4SlotRings = struct {
         }
         for (&self.view_ple_before) |*b| buffer.freeBuffer(b);
         buffer.freeBuffer(&self.ple_before);
+        buffer.freeBuffer(&self.memory);
         allocator.free(self.base);
         allocator.free(self.order);
         self.* = .{};
@@ -2465,6 +2478,8 @@ const PromptCache = struct {
     // token after the checkpoint (the next chunk's priming starts from it).
     ple: CudaBuffer = std.mem.zeroes(CudaBuffer),
     q4_pending: CudaBuffer = std.mem.zeroes(CudaBuffer),
+    /// The memory of all of these when they share one allocation.
+    memory: CudaBuffer = std.mem.zeroes(CudaBuffer),
     tokens: []const u32 = &.{},
     valid: bool = false,
     force_block: bool = false,
@@ -2479,6 +2494,7 @@ const PromptCache = struct {
         for (self.conv) |*b| buffer.freeBuffer(b);
         buffer.freeBuffer(&self.ple);
         buffer.freeBuffer(&self.q4_pending);
+        buffer.freeBuffer(&self.memory);
         a.free(self.recurrent);
         a.free(self.conv);
         a.free(self.conv_off);
@@ -2981,6 +2997,8 @@ pub const ForwardCuda = struct {
     /// logits from half the bytes); empty when off. ZINC_ROUTER_BF16=0 keeps
     /// the F32 router. Read once at init.
     router16: []CudaBuffer = &.{},
+    /// The memory of all router16 copies (buffer.Block).
+    router16_memory: CudaBuffer = no_buffer,
     /// Qwen4 decode's SSM out projection launches early beside the SSM step
     /// (ssm_decode_fused_nt_sig, dmmv_q8_0_dw_wait); ZINC_EARLY_SSM_OUT=0
     /// keeps the ordered pair. ROCm only. Read once at init.
@@ -4679,6 +4697,7 @@ pub const ForwardCuda = struct {
         }
         for (self.router16) |*b| buffer.freeBuffer(b);
         if (self.router16.len != 0) a.free(self.router16);
+        buffer.freeBuffer(&self.router16_memory);
         for (self.kv_k) |*b| buffer.freeBuffer(b);
         for (self.kv_v) |*b| buffer.freeBuffer(b);
         for (self.ssm_conv_state) |*b| buffer.freeBuffer(b);
@@ -7030,6 +7049,22 @@ pub const ForwardCuda = struct {
         if (target.*) |*cache| return cache;
         const a = self.allocator;
         const d = self.d;
+        const f4 = @sizeOf(f32);
+        const rec_bytes = @as(usize, d.ssm_state_len) * f4;
+        const conv_bytes = @as(usize, d.conv_state_len) * f4;
+        const ple_bytes = if (self.q4) |*st| @as(usize, st.pleStateLen()) * f4 else 0;
+        const pending_bytes = if (self.q4 != null) @as(usize, self.q4MtpWidth()) * f4 else 0;
+        // Beside the expert cache a request slot's lies in system memory: a
+        // prompt writes and reads it at most once, in 2 ms each, and a slot's
+        // 63 MiB hold 37 experts, which every token may need. One slot keeps
+        // its own on the device: PromptStore copies it from there.
+        var block: ?buffer.Block = null;
+        errdefer if (block) |*b| buffer.freeBuffer(&b.memory);
+        if (self.q4_slots != null and self.model.expert_pool != null) {
+            var bytes = buffer.Block.bytes(ple_bytes) + buffer.Block.bytes(pending_bytes);
+            for (self.layer_is_attn[0..d.n_layers]) |attn| bytes += if (attn) 0 else buffer.Block.bytes(rec_bytes) + buffer.Block.bytes(conv_bytes);
+            if (PromptDevice.alloc(.{ .fwd = self }, bytes)) |memory| block = .{ .memory = memory };
+        }
         const rec = try a.alloc(CudaBuffer, d.n_layers);
         @memset(rec, std.mem.zeroes(CudaBuffer));
         errdefer {
@@ -7046,21 +7081,19 @@ pub const ForwardCuda = struct {
         errdefer a.free(offsets);
         const h = try a.alloc(f32, d.n_embd);
         errdefer a.free(h);
-        for (0..d.n_layers) |li| {
-            if (self.layer_is_attn[li]) continue;
-            rec[li] = try buffer.createBuffer(self.ctx, @as(usize, d.ssm_state_len) * @sizeOf(f32));
-            conv[li] = try buffer.createBuffer(self.ctx, @as(usize, d.conv_state_len) * @sizeOf(f32));
-        }
         var ple = std.mem.zeroes(CudaBuffer);
         errdefer buffer.freeBuffer(&ple);
         var pending = std.mem.zeroes(CudaBuffer);
         errdefer buffer.freeBuffer(&pending);
-        if (self.q4) |*st| {
-            const ple_len = st.pleStateLen();
-            if (ple_len > 0) ple = try buffer.createBuffer(self.ctx, @as(usize, ple_len) * @sizeOf(f32));
-            pending = try buffer.createBuffer(self.ctx, @as(usize, self.q4MtpWidth()) * @sizeOf(f32));
+        const shared = if (block) |*b| b else null;
+        for (0..d.n_layers) |li| {
+            if (self.layer_is_attn[li]) continue;
+            rec[li] = try blockOrOwn(self.ctx, shared, rec_bytes);
+            conv[li] = try blockOrOwn(self.ctx, shared, conv_bytes);
         }
-        target.* = .{ .recurrent = rec, .conv = conv, .conv_off = offsets, .h = h, .ple = ple, .q4_pending = pending };
+        if (ple_bytes > 0) ple = try blockOrOwn(self.ctx, shared, ple_bytes);
+        if (pending_bytes > 0) pending = try blockOrOwn(self.ctx, shared, pending_bytes);
+        target.* = .{ .recurrent = rec, .conv = conv, .conv_off = offsets, .h = h, .ple = ple, .q4_pending = pending, .memory = if (block) |b| b.memory else std.mem.zeroes(CudaBuffer) };
         return &target.*.?;
     }
 
@@ -10624,11 +10657,16 @@ pub const ForwardCuda = struct {
         if (n == 0) return;
         const bufs = try a.alloc(CudaBuffer, layers);
         @memset(bufs, std.mem.zeroes(CudaBuffer));
+        const bytes = @as(usize, n) * @sizeOf(u16);
+        // Of 1 MiB each for Qwen4: with allocations of their own they would take 2.
+        var block = buffer.Block{ .memory = .{ .handle = null, .size = 0 } };
         var keep = false;
         defer if (!keep) {
             for (bufs) |*b| buffer.freeBuffer(b);
             a.free(bufs);
+            buffer.freeBuffer(&block.memory);
         };
+        block.memory = try buffer.createBuffer(ctx, layers * buffer.Block.bytes(bytes));
         var flag = try buffer.createBuffer(ctx, @sizeOf(u32));
         defer buffer.freeBuffer(&flag);
         const zero: u32 = 0;
@@ -10639,7 +10677,7 @@ pub const ForwardCuda = struct {
         for (0..layers) |li| {
             const t = self.model.getLayer(@intCast(li), "ffn_gate_inp.weight") orelse continue;
             if (t.info.type_ != .f32 or t.info.numElements() != n) continue;
-            bufs[li] = buffer.createBuffer(ctx, @as(usize, n) * @sizeOf(u16)) catch |err| {
+            bufs[li] = block.take(bytes) catch |err| {
                 cmd.commitAndWait();
                 return err;
             };
@@ -10657,6 +10695,7 @@ pub const ForwardCuda = struct {
         }
         keep = true;
         self.router16 = bufs;
+        self.router16_memory = block.memory;
         log.info("router: exact BF16 copies of {d} F32 routers ({d} MiB; ZINC_ROUTER_BF16=0 keeps F32)", .{ copies, (@as(usize, copies) * n * 2) >> 20 });
     }
 
@@ -15345,7 +15384,12 @@ pub const ForwardCuda = struct {
             };
         }
         if (self.attn_split.size > 0 and self.attn_split_rows.size == 0) {
-            self.attn_split_rows = buffer.createBuffer(self.ctx, @as(usize, verify_attn_max_rows) * self.attn_split.size) catch |err| blk: {
+            const bytes = @as(usize, verify_attn_max_rows) * self.attn_split.size;
+            // Each launch that writes them is followed by the one that reads
+            // them, so the passes of request slots and those of one sequence
+            // can use the same.
+            const slots_rows: ?*const CudaBuffer = if (self.q4_slots) |s| (if (s.attn_rows.size >= bytes) &s.attn_rows else null) else null;
+            self.attn_split_rows = (if (slots_rows) |rows| buffer.aliasBuffer(rows, 0, bytes) else buffer.createBuffer(self.ctx, bytes)) catch |err| blk: {
                 log.warn("verify split-attention rows unavailable ({s})", .{@errorName(err)});
                 break :blk .{ .handle = null, .size = 0 };
             };
