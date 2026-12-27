@@ -823,6 +823,7 @@ const Pipelines = struct {
     gemm_q5k_wmma_i8: CudaPipeline, // gfx12 int8-WMMA Q5_K x Q8_1 GEMM
     gemm_q6k_wmma_i8: CudaPipeline, // gfx12 int8-WMMA Q6_K x Q8_1 GEMM
     gemm_wmma_i8_m256: [3]CudaPipeline, // the three above from blocks of 256 rows (ZINC_PREFILL_WMMA_M256)
+    gemm_short: [6]CudaPipeline, // dmmv_fast's Q4_K, Q5_K and Q6_K for 8 tokens, then for 16 (short_prompts)
     gemm_q4k_wmma_i8_t48: CudaPipeline, // exact 48-token short-prompt tile
     gemm_q4k_wmma_i8_t48_direct: CudaPipeline, // register-direct Q4_K short-prompt tile
     gemm_q5k_wmma_i8_t48: CudaPipeline,
@@ -2659,6 +2660,13 @@ pub const ForwardCuda = struct {
     /// ZINC_PREFILL_WMMA_OVERLAP=0 launches them one after the other. Read
     /// once at init.
     prefill_wmma_overlap: bool = false,
+    /// A dense Qwen 3.5-3.8 reads a prompt of 2 to 31 tokens in one batch, and
+    /// its products read each weight once for up to 16 tokens
+    /// (gemm_*_short_t16 and _t8) instead of once a token. They give the bits
+    /// of dmmv_*_fast, a launch a token, which such a batch used before. ROCm;
+    /// ZINC_SHORT_PROMPTS=0 keeps that, and without drafts reads such a prompt
+    /// token by token, with decode's arithmetic. Read once at init.
+    short_prompts: bool = false,
     /// Eight-token Q8_0 four-row and multi4 projections run 16 rows per block
     /// over activations staged in LDS (dmmv_q8_0_btok8_r4x4,
     /// dmmv_multi4_btok8_x4; bit-identical). ROCm; ZINC_BTOK_LDS=0 at init
@@ -3620,6 +3628,7 @@ pub const ForwardCuda = struct {
         pipes.gemm_q5k_wmma_i8 = try init_guard.createPipeline(src.ptr, "gemm_q5k_wmma_i8");
         pipes.gemm_q6k_wmma_i8 = try init_guard.createPipeline(src.ptr, "gemm_q6k_wmma_i8");
         for (&pipes.gemm_wmma_i8_m256, [_][*:0]const u8{ "gemm_q4k_wmma_i8_m256", "gemm_q5k_wmma_i8_m256", "gemm_q6k_wmma_i8_m256" }) |*pipe, name| pipe.* = try init_guard.createPipeline(src.ptr, name);
+        for (&pipes.gemm_short, [_][*:0]const u8{ "gemm_q4k_short_t8", "gemm_q5k_short_t8", "gemm_q6k_short_t8", "gemm_q4k_short_t16", "gemm_q5k_short_t16", "gemm_q6k_short_t16" }) |*pipe, name| pipe.* = try init_guard.createPipeline(src.ptr, name);
         pipes.gemm_q4k_wmma_i8_t48 = try init_guard.createPipeline(src.ptr, "gemm_q4k_wmma_i8_t48");
         pipes.gemm_q4k_wmma_i8_t48_direct = try init_guard.createPipeline(src.ptr, "gemm_q4k_wmma_i8_t48_direct");
         pipes.gemm_q5k_wmma_i8_t48 = try init_guard.createPipeline(src.ptr, "gemm_q5k_wmma_i8_t48");
@@ -3867,6 +3876,7 @@ pub const ForwardCuda = struct {
         self.prefill_wmma_acc = envFlag("ZINC_PREFILL_WMMA_ACC", true);
         self.prefill_wmma_m256 = is_rocm and !is_level_zero and envFlag("ZINC_PREFILL_WMMA_M256", true);
         self.prefill_wmma_overlap = is_rocm and !is_level_zero and envFlag("ZINC_PREFILL_WMMA_OVERLAP", true);
+        self.short_prompts = is_rocm and !is_level_zero and self.q4 == null and d.n_experts == 0 and d.n_embd % 1024 == 0 and envFlag("ZINC_SHORT_PROMPTS", true);
         self.use_ple_rows = envFlag("ZINC_PLE_ROWS", true);
         self.use_dense_rows = envFlag("ZINC_ATTN_DENSE_ROWS", true);
         self.use_slot_hc_fuse = envFlag("ZINC_SLOT_HC_FUSE", true);
@@ -10992,6 +11002,12 @@ pub const ForwardCuda = struct {
         return true;
     }
 
+    /// Whether a prompt of 2 to 31 tokens is read in one batch also without
+    /// drafts (prefill_policy.Options.short_prompts).
+    pub fn readsShortPrompts(self: *const ForwardCuda) bool {
+        return self.short_prompts;
+    }
+
     /// Whether this projection takes the shared Q8-activation GEMM path. Paired
     /// projections can use this to safely retain the quantized activation tile.
     fn prefillUsesQ8(self: *ForwardCuda, w: *const LoadedTensor, M: u32, T: u32) bool {
@@ -11089,12 +11105,13 @@ pub const ForwardCuda = struct {
     }
 
     /// gemmDispatchPrefillImpl, which can also add the projection into a
-    /// residual. When the ROCm int8 WMMA GEMMs take it and `acc_into` is set,
-    /// they add their tiles into `acc_into` (acc_mode 1) and this returns
-    /// true; `y` is left untouched. Every other path writes `y` and returns
-    /// false, and the caller adds `y` into the residual itself. The WMMA
-    /// store's one f32 addition is add_inplace's, so the residual is the same
-    /// bit for bit (tools/validate_rocm_wmma_acc.c). With `beside` their
+    /// residual. When the ROCm int8 WMMA GEMMs or the short-prompt kernels
+    /// take it and `acc_into` is set, they add their tiles into `acc_into`
+    /// (acc_mode 1) and this returns true; `y` is left untouched. Every other
+    /// path writes `y` and returns false, and the caller adds `y` into the
+    /// residual itself. Their store's one f32 addition is add_inplace's, so the
+    /// residual is the same bit for bit (tools/validate_rocm_wmma_acc.c,
+    /// tools/validate_rocm_short_prompt.c). With `beside` the WMMA GEMMs'
     /// launches do not wait for the projection before this one
     /// (gemmDispatchPrefillNext).
     fn gemmDispatchPrefillTo(self: *ForwardCuda, cmd: *command.CudaCommand, w: *const LoadedTensor, x: *const CudaBuffer, y: *const CudaBuffer, M: u32, K: u32, T: u32, reuse_q8: bool, acc_into: ?*const CudaBuffer, beside: bool) bool {
@@ -11457,6 +11474,24 @@ pub const ForwardCuda = struct {
             }
         } else {
             const push = DmmvPush{ .M = M, .K = K };
+            if (self.short_prompts and T > 1 and T < 32 and idx < 3 and K % 1024 == 0) {
+                // The bits of the matvecs below, from one pass over the weight.
+                const plan = prefill_policy.shortLaunches(T);
+                const short = GemmPush{ .M = M, .K = K, .T = plan.whole, .acc_mode = @intFromBool(acc_into != null) };
+                const args = [_]*const CudaBuffer{ &w.gpu_buffer, x, acc_into orelse y };
+                if (plan.whole > 0)
+                    cmd.dispatch(&self.pipes.gemm_short[3 + idx], .{ ceilDiv(plan.whole, 16), ceilDiv(M, 32), 1 }, .{ 512, 1, 1 }, &args, &short, @sizeOf(GemmPush), 0);
+                if (plan.rest > 0) {
+                    var rest = short;
+                    rest.T = plan.rest;
+                    rest.x_offset = plan.whole * K * 4;
+                    rest.y_offset = plan.whole * M * 4;
+                    // Other tokens than the launch before it, which itself
+                    // waited for all earlier ones: so beside it.
+                    dispatchBeside(cmd, plan.whole > 0 and self.prefill_wmma_overlap, &self.pipes.gemm_short[idx], .{ 1, ceilDiv(M, 32), 1 }, .{ 512, 1, 1 }, &args, &rest, @sizeOf(GemmPush), 0);
+                }
+                return acc_into != null;
+            }
             if (idx < 4) {
                 cmd.dispatch(&self.pipes.dmmv_fast[idx], .{ M, T, 1 }, .{ dmmv_fast_block, 1, 1 }, &.{ &w.gpu_buffer, x, y }, &push, @sizeOf(DmmvPush), 0);
             } else {

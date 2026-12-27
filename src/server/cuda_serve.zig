@@ -1346,14 +1346,15 @@ pub const ServeEngine = struct {
             return;
         };
         // Short single-slot MoE uses the same batched prefill and SSM
-        // reduction as CLI. Other short prompts keep per-token prefill;
-        // long prompts retain the existing batched path.
+        // reduction as CLI, and a dense Qwen its kernels for short prompts.
+        // Other short prompts keep per-token prefill; long prompts retain the
+        // existing batched path.
         // A/B toggle: ZINC_BATCHED_PREFILL=0 disables (uses per-token fallback).
-        const cli_moe_short = switch (fwd) {
-            .qwen => |q| q.useCliMoeSlotPrefill(np),
+        const short_batched = switch (fwd) {
+            .qwen => |q| q.useCliMoeSlotPrefill(np) or (np > 1 and q.readsShortPrompts()),
             .gemma, .inkling, .glimmer => false,
         };
-        const use_batched = (np >= prefill_policy.batch_threshold or cli_moe_short or fwd == .inkling or fwd == .glimmer) and
+        const use_batched = (np >= prefill_policy.batch_threshold or short_batched or fwd == .inkling or fwd == .glimmer) and
             (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
                 !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
         const batched = if (use_batched)

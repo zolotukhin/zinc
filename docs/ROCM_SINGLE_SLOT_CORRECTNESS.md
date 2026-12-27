@@ -31,6 +31,9 @@ for 2–31 prompt tokens. Long inputs retain their previous path. The shared
 32-token threshold and tests prevent the scheduler and scan choices from
 separating again.
 
+Builds after 0.6.0 also batch such prompts of the dense Qwen 3.5, 3.6 and 3.8, in every
+slot and in the CLI: see [prompts of less than 32 tokens](ROCM.md#prompts-of-less-than-32-tokens).
+
 ## Decode arithmetic after scratch growth
 
 The new recovery checks exposed a second issue in dense 27B and 9B. Their

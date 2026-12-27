@@ -2135,8 +2135,8 @@ fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, ma
     var pos: u32 = 0;
     var next_tok: u32 = 0;
     var prefill_timer = try host_io.Timer.start();
-    // Keep short dense ROCm Qwen prompts on serial arithmetic; long inputs,
-    // MoE, and prepared MTP retain batching. See the shared policy's regression.
+    // A dense ROCm Qwen reads a prompt under 32 tokens serially where the
+    // engine has no kernels for short prompts. See the shared policy.
     var used_batched = false;
     if (comptime @hasDecl(@TypeOf(fwd.*), "prefillBatched")) {
         if (prefill_policy.useBatched(prompt_tokens.len, .{
@@ -2144,6 +2144,7 @@ fn runCudaDecode(fwd: anytype, model: *loader_cuda_mod.Model, config: Config, ma
             .hybrid_dense = model.config.architecture == .qwen35 and model.config.n_experts == 0,
             .mtp_prepared = mtp_prepared,
             .enabled = batchedPrefillDefaultOn(),
+            .short_prompts = if (comptime @hasDecl(@TypeOf(fwd.*), "readsShortPrompts")) fwd.readsShortPrompts() else false,
         })) {
             // Default-on path: degrade gracefully to the per-token loop if the
             // batched path fails (e.g. a large-prompt scratch allocation on a

@@ -650,6 +650,34 @@ Check each report's source version before applying experimental controls to a
 stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/benchmarks/#rdna-rocm);
 [benchmarking](BENCHMARKING.md) explains how it is measured.
 
+### Prompts of less than 32 tokens
+
+Up to 0.6.0, Qwen 3.5, 3.6 and 3.8 read such a prompt no faster than they write: every
+token was a pass of its own over the weights. A chat's first "Hello" waited for that,
+and so did a short next message. Later builds pass over the weights once for up to 16
+tokens. On an R9700, for the prompt alone:
+
+| Prompt    | Qwen 3.8 27B, 0.6.0 | Later  | Qwen 3.5 9B, 0.6.0 | Later |
+| --------- | ------------------- | ------ | ------------------ | ----- |
+| 2 tokens  | 60 to 62 ms         | 46 ms  | 19 to 22 ms        | 16 ms |
+| 5 tokens  | 135 to 154 ms       | 47 ms  | 42 to 55 ms        | 16 ms |
+| 11 tokens | 295 to 340 ms       | 71 ms  | 87 to 121 ms       | 23 ms |
+| 16 tokens | 453 to 494 ms       | 73 ms  | 125 to 176 ms      | 24 ms |
+| 23 tokens | 642 to 711 ms       | 111 ms | 198 to 253 ms      | 35 ms |
+| 31 tokens | 853 to 958 ms       | 134 ms | 258 to 342 ms      | 41 ms |
+
+- **With drafts,** the first figure of 0.6.0 and the default for a model with a NextN
+  block: `gemm_*_short_t16` and `_t8` give the bits of the matrix-vector products that
+  they replace, so replies stay the same to the word.
+- **Without drafts,** the second figure: 0.6.0 read the prompt with the decoder's 8-bit
+  activations. Now it is read in one batch with full activations, like a longer one,
+  so a reply can be worded differently than before.
+
+On a server with one slot, the first word of a reply to a short question then comes after
+0.11 seconds instead of 0.48 with the 27B, and after 0.04 instead of 0.20 with the 9B.
+`ZINC_SHORT_PROMPTS=0` brings the earlier way back. Models with experts, and those whose
+width is not a multiple of 1,024 values, are read as before.
+
 ## Sampling
 
 Qwen4 requests with a `temperature` above 0 sample. The `repetition_penalty`

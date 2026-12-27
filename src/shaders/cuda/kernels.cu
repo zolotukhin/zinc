@@ -16294,6 +16294,388 @@ extern "C" __global__ __launch_bounds__(1024) void gemm_q6k_wmma_i8_m256(
     zinc_gemm_q6k_m256(a, xq, y, pc, tile);
 }
 
+// ---- gemm_q4k_short_t8 and _t16, the same for q5k and q6k ------------------
+// dmmv_q4k_fast, dmmv_q5k_fast and dmmv_q6k_fast (blocks of 64) bit for bit,
+// for a prompt of up to 8 or 16 tokens. Those read the whole weight once for
+// every token, these once for all of them.
+// - A block is 32 rows, four for each pair of waves. The pair's 64 lanes are
+//   the 64 threads of a matvec: for each row and token a lane holds the
+//   partial sum that the thread has there, and adds the same products in the
+//   same order.
+// - A step takes four superblocks (1,024 values) of a row. Its activations go
+//   through shared memory once for all rows, the weights straight into
+//   registers, a step ahead.
+// - The step is assembly, for the sake of its registers. A dual instruction
+//   takes operands from four banks and writes one even and one odd register.
+//   The compiler paired two of five fused operations and spilled. Here all but
+//   a few run in pairs: odd tokens are one operation behind the even ones.
+// Grid: (ceil(T / tokens), ceil(M / 32)). K is a multiple of 1,024. What lies
+// past T or M is not written, and the last row or token is read in its place.
+// tools/validate_rocm_short_prompt.c compares every word with the matvecs.
+#define ZINC_SHORT_MACROS \
+    /* Values: v0.. the sums (row * tokens + token), v65.. the activations of \
+       eight tokens, v99.. the weights of four rows, v116.. the products of \
+       eight tokens, zC.. the rows in hand, zD.. those of the next step. A \
+       pair's two operations read different register banks (number mod 4) and \
+       write one even and one odd register. */ \
+    ".set zN, 8*zH\n" \
+    ".set zC, 124\n" \
+    ".if zK == 2\n" \
+    "  .set zD, 156\n" \
+    ".else\n" \
+    "  .set zD, 152\n" \
+    ".endif\n" \
+    /* Four weights for each of a row's values \j of Q4_K or Q5_K: d * scale * \
+       value - dmin * min. */ \
+    ".macro ZSP_W45 r, j\n" \
+    "  .set zc, zC+7*\\r\n" \
+    "  .set zw, 99+4*\\r\n" \
+    "  .if \\j == 0\n" \
+    "    v_and_b32 v64, 63, v[zc+1]\n" \
+    "    v_and_b32 v97, 63, v[zc+2]\n" \
+    "  .elseif \\j == 1\n" \
+    "    v_bfe_u32 v64, v[zc+1], 8, 6\n" \
+    "    v_bfe_u32 v97, v[zc+2], 8, 6\n" \
+    "  .else\n" \
+    "    v_lshrrev_b32 v98, 2+8*(\\j&1), v[zc+1]\n" \
+    "    v_bfe_u32 v64, v[zc+3], 8*(\\j&1), 4\n" \
+    "    v_lshrrev_b32 v115, 2+8*(\\j&1), v[zc+2]\n" \
+    "    v_bfe_u32 v97, v[zc+3], 4+8*(\\j&1), 4\n" \
+    "    v_and_or_b32 v64, v98, 48, v64\n" \
+    "    v_and_or_b32 v97, v115, 48, v97\n" \
+    "  .endif\n" \
+    "  v_cvt_f32_ubyte0 v64, v64\n" \
+    "  v_cvt_f32_ubyte0 v97, v97\n" \
+    "  .if \\j & 1\n" \
+    "    v_lshrrev_b32 v98, 4, v[zc+4+(\\j>>1)]\n" \
+    "    v_and_b32 v98, %[low], v98\n" \
+    "  .else\n" \
+    "    v_and_b32 v98, %[low], v[zc+4+(\\j>>1)]\n" \
+    "  .endif\n" \
+    "  v_fma_mix_f32 v64, v[zc], v64, neg(0) op_sel_hi:[1,0,0]\n" \
+    "  v_fma_mix_f32 v97, v[zc], v97, neg(0) op_sel:[1,0,0] op_sel_hi:[1,0,0]\n" \
+    "  .if zK == 1\n" \
+    "    v_lshrrev_b32 v115, (\\j&1)+4*(\\j>>1), v[zc+6]\n" \
+    "    v_and_b32 v115, %[bits], v115\n" \
+    "    v_lshl_or_b32 v98, v115, 4, v98\n" \
+    "  .endif\n" \
+    "  v_cvt_f32_ubyte0 v[zw], v98\n" \
+    "  v_cvt_f32_ubyte1 v[zw+1], v98\n" \
+    "  v_cvt_f32_ubyte2 v[zw+2], v98\n" \
+    "  v_cvt_f32_ubyte3 v[zw+3], v98\n" \
+    "  v_fma_f32 v[zw], v64, v[zw], -v97\n" \
+    "  v_fma_f32 v[zw+1], v64, v[zw+1], -v97\n" \
+    "  v_fma_f32 v[zw+2], v64, v[zw+2], -v97\n" \
+    "  v_fma_f32 v[zw+3], v64, v[zw+3], -v97\n" \
+    ".endm\n" \
+    /* The same for Q6_K: d * scale * (value - 32), a scale for each. */ \
+    ".macro ZSP_W6 r, j\n" \
+    "  .set zc, zC+8*\\r\n" \
+    "  .set zw, 99+4*\\r\n" \
+    "  .irp s, 0, 1, 2, 3\n" \
+    "    v_cvt_f32_ubyte\\j v[zw+\\s], v[zc+\\s]\n" \
+    "  .endr\n" \
+    "  .irp s, 0, 2\n" \
+    "    v_dual_add_f32 v[zw+\\s], 0xc2000000, v[zw+\\s] :: v_dual_add_f32 v[zw+\\s+1], 0xc2000000, v[zw+\\s+1]\n" \
+    "  .endr\n" \
+    "  .irp s, 0, 2\n" \
+    "    v_dual_mul_f32 v[zw+\\s], v[zc+4+\\s], v[zw+\\s] :: v_dual_mul_f32 v[zw+\\s+1], v[zc+5+\\s], v[zw+\\s+1]\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    /* The rows that were read ahead become the ones in hand. */ \
+    ".macro ZSP_TAKE r\n" \
+    "  .if zK == 2\n" \
+    "    .set zc, zC+8*\\r\n" \
+    "    .set zd, zD+6*\\r\n" \
+    "    v_lshrrev_b32 v[zd+3], %[sh], v[zd+3]\n" \
+    "    v_lshrrev_b32 v[zd+4], %[sh], v[zd+4]\n" \
+    "    v_lshlrev_b32 v64, 4, v[zd+2]\n" \
+    "    v_lshlrev_b32 v97, 2, v[zd+2]\n" \
+    "    v_lshrrev_b32 v98, 4, v[zd]\n" \
+    "    v_lshrrev_b32 v115, 4, v[zd+1]\n" \
+    "    v_bfi_b32 v[zc], %[low], v[zd], v64\n" \
+    "    v_bfi_b32 v[zc+1], %[low], v[zd+1], v97\n" \
+    "    v_lshrrev_b32 v64, 2, v[zd+2]\n" \
+    "    v_bfi_b32 v[zc+2], %[low], v98, v[zd+2]\n" \
+    "    v_bfi_b32 v[zc+3], %[low], v115, v64\n" \
+    "    .irp s, 0, 1, 2, 3\n" \
+    "      v_and_b32 v[zc+\\s], %[bits], v[zc+\\s]\n" \
+    "    .endr\n" \
+    "    v_bfe_i32 v[zc+4], v[zd+3], 0, 8\n" \
+    "    v_bfe_i32 v[zc+5], v[zd+3], 16, 8\n" \
+    "    v_bfe_i32 v[zc+6], v[zd+4], 0, 8\n" \
+    "    v_bfe_i32 v[zc+7], v[zd+4], 16, 8\n" \
+    "    .irp s, 4, 5, 6, 7\n" \
+    "      v_cvt_f32_i32 v[zc+\\s], v[zc+\\s]\n" \
+    "    .endr\n" \
+    "    .irp s, 4, 5, 6, 7\n" \
+    "      v_fma_mix_f32 v[zc+\\s], v[zd+5], v[zc+\\s], neg(0) op_sel_hi:[1,0,0]\n" \
+    "    .endr\n" \
+    "  .else\n" \
+    "    .set zc, zC+7*\\r\n" \
+    "    .set zd, zD+7*\\r\n" \
+    "    v_mov_b32 v[zc], v[zd]\n" \
+    "    v_lshrrev_b32 v[zc+1], %[sh], v[zd+1]\n" \
+    "    v_lshrrev_b32 v[zc+2], %[sh], v[zd+2]\n" \
+    "    v_lshrrev_b32 v[zc+3], %[sh], v[zd+3]\n" \
+    "    v_mov_b32 v[zc+4], v[zd+4]\n" \
+    "    v_mov_b32 v[zc+5], v[zd+5]\n" \
+    "    .if zK == 1\n" \
+    "      v_lshrrev_b32 v64, 3, %[sh]\n" \
+    "      v_lshrrev_b32 v[zc+6], v64, v[zd+6]\n" \
+    "    .endif\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZSP_READ r, p\n" \
+    "  .if zK == 2\n" \
+    "    global_load_b32 v[zD+6*\\r], %[qat], \\p\n" \
+    "    global_load_b32 v[zD+6*\\r+1], %[qat], \\p offset:32\n" \
+    "    global_load_b32 v[zD+6*\\r+2], %[bat], \\p\n" \
+    "    global_load_b64 v[zD+6*\\r+3:zD+6*\\r+4], %[hat], \\p\n" \
+    "    global_load_u16 v[zD+6*\\r+5], %[dat], \\p\n" \
+    "  .else\n" \
+    "    global_load_b128 v[zD+7*\\r:zD+7*\\r+3], %[hat], \\p\n" \
+    "    global_load_b32 v[zD+7*\\r+4], %[qat], \\p\n" \
+    "    global_load_b32 v[zD+7*\\r+5], %[qat], \\p offset:64\n" \
+    "    .if zK == 1\n" \
+    "      global_load_b32 v[zD+7*\\r+6], %[bat], \\p\n" \
+    "    .endif\n" \
+    "  .endif\n" \
+    ".endm\n" \
+    ".macro ZSP_ROWS\n" \
+    "  ZSP_READ 0, %[w0]\n" \
+    "  ZSP_READ 1, %[w1]\n" \
+    "  ZSP_READ 2, %[w2]\n" \
+    "  ZSP_READ 3, %[w3]\n" \
+    ".endm\n" \
+    /* This wave's share of the next step's activations. */ \
+    ".macro ZSP_ASK\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    .if zK == 2\n" \
+    "      .set zo, 128*\\i\n" \
+    "    .else\n" \
+    "      .set zo, 512*(\\i>>1)+128*(\\i&1)\n" \
+    "    .endif\n" \
+    "    global_load_b128 v[65+4*\\i:68+4*\\i], %[xat], %[x0] offset:zo\n" \
+    "    .if zH == 2\n" \
+    "      global_load_b128 v[81+4*\\i:84+4*\\i], %[xat], %[x1] offset:zo\n" \
+    "    .endif\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    /* Into shared memory: [token][value][lane of 64][four that go with one \
+       sum]. Q6_K has them 32 apart. */ \
+    ".macro ZSP_PUT u\n" \
+    "  .set zx, 65+16*\\u\n" \
+    "  v_lshl_add_u32 v64, %[pair], 12, %[get]\n" \
+    "  .if zK == 2\n" \
+    "    .irp i, 0, 1, 2, 3\n" \
+    "      v_dual_mov_b32 v[99+4*\\i], v[zx+\\i] :: v_dual_mov_b32 v[100+4*\\i], v[zx+4+\\i]\n" \
+    "      v_mov_b32 v[101+4*\\i], v[zx+8+\\i]\n" \
+    "      v_mov_b32 v[102+4*\\i], v[zx+12+\\i]\n" \
+    "    .endr\n" \
+    "    .set zx, 99\n" \
+    "  .endif\n" \
+    "  .irp i, 0, 1, 2, 3\n" \
+    "    ds_store_b128 v64, v[zx+4*\\i:zx+3+4*\\i] offset:(\\u*32+\\i)*1024\n" \
+    "  .endr\n" \
+    ".endm\n" \
+    ".macro ZSP_GET t, h, j\n" \
+    "  ds_load_b128 v[65+4*(\\t):68+4*(\\t)], %[get] offset:((8*(\\h)+(\\t))*4+(\\j))*1024\n" \
+    ".endm\n" \
+    /* Row r of tokens 8h..8h+7: p = w1 x1, + w0 x0, + w2 x2, + w3 x3, and p to \
+       the sum. Odd tokens are one operation behind, up to the next row. Then \
+       the activations of what comes next, nh and nj, replace these. */ \
+    ".macro ZSP_SUMS h, nh, nj\n" \
+    "  .irp r, 0, 1, 2, 3\n" \
+    "    .set zw, 99+4*\\r\n" \
+    "    .set za, \\r*zN+8*\\h\n" \
+    "    .irp t, 0, 2, 4, 6\n" \
+    "      .if \\r == 0\n" \
+    "        v_mul_f32 v[116+(\\t^2)], v[zw+1], v[66+4*\\t]\n" \
+    "      .else\n" \
+    "        v_dual_mul_f32 v[116+(\\t^2)], v[zw+1], v[66+4*\\t] :: v_dual_add_f32 v[za-zN+\\t+1], v[za-zN+\\t+1], v[117+(\\t^2)]\n" \
+    "      .endif\n" \
+    "    .endr\n" \
+    "    .irp t, 0, 2, 4, 6\n" \
+    "      v_dual_fmac_f32 v[116+(\\t^2)], v[zw], v[65+4*\\t] :: v_dual_mul_f32 v[117+(\\t^2)], v[zw+1], v[70+4*\\t]\n" \
+    "    .endr\n" \
+    "    .irp t, 0, 2, 4, 6\n" \
+    "      v_dual_fmac_f32 v[116+(\\t^2)], v[zw+2], v[67+4*\\t] :: v_dual_fmac_f32 v[117+(\\t^2)], v[zw], v[69+4*\\t]\n" \
+    "    .endr\n" \
+    "    .irp t, 0, 2, 4, 6\n" \
+    "      v_dual_fmac_f32 v[116+(\\t^2)], v[zw+3], v[68+4*\\t] :: v_dual_fmac_f32 v[117+(\\t^2)], v[zw+2], v[71+4*\\t]\n" \
+    "    .endr\n" \
+    "    .if \\r == 3 && \\nj < 4\n" \
+    "      .irp t, 0, 2, 4, 6\n" \
+    "        ZSP_GET \\t, \\nh, \\nj\n" \
+    "      .endr\n" \
+    "    .endif\n" \
+    "    .irp t, 0, 4\n" \
+    "      v_dual_add_f32 v[za+\\t], v[za+\\t], v[118+\\t] :: v_dual_fmac_f32 v[119+\\t], v[zw+3], v[72+4*\\t]\n" \
+    "      v_dual_add_f32 v[za+2+\\t], v[za+2+\\t], v[116+\\t] :: v_dual_fmac_f32 v[117+\\t], v[80+4*\\t], v[zw+3]\n" \
+    "    .endr\n" \
+    "  .endr\n" \
+    "  .if \\nj < 4\n" \
+    "    .irp t, 1, 3, 5, 7\n" \
+    "      ZSP_GET \\t, \\nh, \\nj\n" \
+    "    .endr\n" \
+    "  .endif\n" \
+    "  .irp t, 1, 3, 5, 7\n" \
+    "    v_add_f32 v[za+\\t], v[za+\\t], v[116+(\\t^2)]\n" \
+    "  .endr\n" \
+    ".endm\n"
+#define ZINC_SHORT_V8(n) "v" #n "0", "v" #n "1", "v" #n "2", "v" #n "3", "v" #n "4", "v" #n "5", "v" #n "6", "v" #n "7", "v" #n "8", "v" #n "9"
+typedef float ZincF32x32 __attribute__((ext_vector_type(32)));
+
+// The same value in every lane, for a scalar register.
+__device__ __forceinline__ unsigned long long zinc_wave_uniform(const void* p) {
+    const unsigned long long v = (unsigned long long)p;
+    return (unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)v) |
+        (unsigned long long)(unsigned)__builtin_amdgcn_readfirstlane((int)(unsigned)(v >> 32)) << 32;
+}
+
+// KIND 0: Q4_K, 1: Q5_K, 2: Q6_K. HALVES: eight tokens each.
+template <unsigned KIND, unsigned HALVES>
+__device__ __forceinline__ void zinc_gemm_short(const unsigned char* __restrict__ a, const float* __restrict__ x, float* __restrict__ y, GemmPush pc) {
+    constexpr unsigned TOKS = 8u * HALVES, BLOCK = KIND == 0u ? 144u : KIND == 1u ? 176u : 210u;
+    __shared__ __align__(16) float tile[TOKS * 4u * 64u * 4u];
+    const unsigned pair = threadIdx.x >> 6, lane64 = threadIdx.x & 63u, lane = lane64 & 31u, grp = lane64 >> 4, itid = lane64 & 15u;
+    const unsigned tok0 = blockIdx.x * TOKS, row0 = blockIdx.y * 32u + pair * 4u;
+    const float* const act = x + (pc.x_offset >> 2);
+    auto row = [&](unsigned r) { return zinc_wave_uniform(a + pc.a_offset + (size_t)min(row0 + r, pc.M - 1u) * (pc.K >> 8) * BLOCK); };
+    auto token = [&](unsigned t) { return zinc_wave_uniform(act + (size_t)min(tok0 + t, pc.T - 1u) * pc.K); };
+    unsigned long long w0 = row(0u), w1 = row(1u), w2 = row(2u), w3 = row(3u), x0 = token(pair), x1 = token(HALVES == 2u ? pair + 8u : pair);
+    unsigned xat, qat, bat, hat, dat, sh, bits;
+    if (KIND == 2u) {
+        const unsigned half_id = itid >> 3, e = (itid & 7u) * 4u;
+        xat = (grp * 256u + half_id * 128u + e) * 4u;
+        qat = grp * BLOCK + half_id * 64u + e;
+        bat = grp * BLOCK + 128u + half_id * 32u + e;
+        hat = grp * BLOCK + 192u + half_id * 8u;
+        dat = grp * BLOCK + 208u;
+        sh = (e >> 4) * 8u;
+        bits = 0x3f3f3f3fu;
+    } else {
+        const unsigned il = itid >> 2, half_id = il >> 1, l0 = 4u * (2u * (itid & 3u) + (il & 1u));
+        xat = (grp * 256u + half_id * 64u + l0) * 4u;
+        qat = grp * BLOCK + (KIND == 1u ? 48u : 16u) + half_id * 32u + l0;
+        hat = grp * BLOCK;
+        bat = KIND == 1u ? hat + 16u + l0 : hat;
+        dat = hat; // not read: no register of its own
+        sh = half_id * 16u;
+        bits = 0x01010101u;
+    }
+    unsigned steps = pc.K >> 10;
+    const unsigned base = (unsigned)(size_t)tile;
+    ZincF32x32 sum0, sum1;
+    asm volatile(".set zK, %c[kind]\n.set zH, %c[halves]\n" ZINC_SHORT_MACROS R"(
+s_wait_alu depctr_sa_sdst(0) depctr_va_sdst(0)
+.irp v, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62
+  .if \v < 4*zN
+    v_dual_mov_b32 v[\v], 0 :: v_dual_mov_b32 v[\v+1], 0
+  .endif
+.endr
+ZSP_ROWS
+ZSP_ASK
+s_barrier_signal -1
+.p2align 6
+.Lzinc_short%=:
+s_wait_loadcnt 0
+s_barrier_wait -1
+ZSP_PUT 0
+.if zH == 2
+  ZSP_PUT 1
+.endif
+s_wait_dscnt 0
+s_barrier_signal -1
+.irp r, 0, 1, 2, 3
+  ZSP_TAKE \r
+.endr
+s_cmp_eq_u32 %[steps], 1
+s_cbranch_scc1 .Lzinc_short_last%=
+s_add_nc_u64 %[w0], %[w0], 4*%c[block]
+s_add_nc_u64 %[w1], %[w1], 4*%c[block]
+s_add_nc_u64 %[w2], %[w2], 4*%c[block]
+s_add_nc_u64 %[w3], %[w3], 4*%c[block]
+s_wait_alu depctr_sa_sdst(0)
+ZSP_ROWS
+.Lzinc_short_last%=:
+s_barrier_wait -1
+.irp t, 0, 1, 2, 3, 4, 5, 6, 7
+  ZSP_GET \t, 0, 0
+.endr
+.irp j, 0, 1, 2, 3
+  .irp r, 0, 1, 2, 3
+    .if zK == 2
+      ZSP_W6 \r, \j
+    .else
+      ZSP_W45 \r, \j
+    .endif
+  .endr
+  s_wait_dscnt 0
+  .if zH == 2
+    ZSP_SUMS 0, 1, \j
+    s_wait_dscnt 0
+    ZSP_SUMS 1, 0, (\j+1)
+  .else
+    ZSP_SUMS 0, 0, (\j+1)
+  .endif
+.endr
+s_barrier_signal -1
+s_add_co_i32 %[steps], %[steps], -1
+s_add_nc_u64 %[x0], %[x0], 4096
+s_add_nc_u64 %[x1], %[x1], 4096
+s_wait_alu depctr_sa_sdst(0)
+s_cmp_eq_u32 %[steps], 0
+s_cbranch_scc1 .Lzinc_short_done%=
+ZSP_ASK
+s_branch .Lzinc_short%=
+.Lzinc_short_done%=:
+s_barrier_wait -1
+.irp m, W45, W6, TAKE, READ, ROWS, ASK, PUT, GET, SUMS
+  .purgem ZSP_\m
+.endr
+)"
+        : [s0] "=&{v[0:31]}"(sum0), [s1] "=&{v[32:63]}"(sum1), [w0] "+s"(w0), [w1] "+s"(w1), [w2] "+s"(w2), [w3] "+s"(w3), [x0] "+s"(x0), [x1] "+s"(x1), [steps] "+s"(steps)
+        : [xat] "v"(xat), [qat] "v"(qat), [bat] "v"(bat), [hat] "v"(hat), [dat] "v"(dat), [sh] "v"(sh), [get] "v"(base + lane64 * 16u), [pair] "v"(pair),
+          [low] "s"(0x0f0f0f0fu), [bits] "s"(bits), [kind] "i"(KIND), [halves] "i"(HALVES), [block] "i"(BLOCK)
+        : "memory", "scc", "v64", "v65", "v66", "v67", "v68", "v69", ZINC_SHORT_V8(7), ZINC_SHORT_V8(8), ZINC_SHORT_V8(9), ZINC_SHORT_V8(10), ZINC_SHORT_V8(11), ZINC_SHORT_V8(12),
+          ZINC_SHORT_V8(13), ZINC_SHORT_V8(14), ZINC_SHORT_V8(15), ZINC_SHORT_V8(16), ZINC_SHORT_V8(17));
+
+    // The lanes' sums as zinc_block_reduce_sum adds them, 32 rows and tokens at
+    // a time; each wave of a pair finishes half of them.
+    const unsigned wave = lane64 >> 5;
+    float mine = 0.0f;
+    #pragma unroll
+    for (unsigned h = 0u; h < HALVES; h++) {
+        float part[32];
+        #pragma unroll
+        for (unsigned i = 0u; i < 32u; i++) part[i] = h == 0u ? sum0[i] : sum1[i];
+        const float s = zinc_warp_sum_rows<32>(part, lane);
+        if (h == (HALVES == 2u ? wave : 0u)) mine = s;
+        tile[(pair * 2u + h) * 64u + lane64] = s;
+    }
+    __syncthreads();
+    if (HALVES == 1u && wave != 0u) return;
+    const unsigned at = (HALVES == 2u ? wave : 0u) * 32u + lane, r = row0 + at / TOKS, t = tok0 + at % TOKS;
+    if (r >= pc.M || t >= pc.T) return;
+    const float other = tile[(pair * 2u + (HALVES == 2u ? wave : 0u)) * 64u + (lane64 ^ 32u)];
+    const float total = (wave == 0u ? mine + other : other + mine) + 0.0f;
+    float* const to = y + (pc.y_offset >> 2) + (size_t)t * pc.M + r;
+    *to = pc.acc_mode != 0u ? *to + total : total;
+}
+#define ZINC_SHORT(NAME, KIND, HALVES) \
+    extern "C" __global__ __launch_bounds__(512) void NAME(const unsigned char* __restrict__ a, const float* __restrict__ x, float* __restrict__ y, GemmPush pc) { zinc_gemm_short<KIND, HALVES>(a, x, y, pc); }
+ZINC_SHORT(gemm_q4k_short_t8, 0, 1)
+ZINC_SHORT(gemm_q4k_short_t16, 0, 2)
+ZINC_SHORT(gemm_q5k_short_t8, 1, 1)
+ZINC_SHORT(gemm_q5k_short_t16, 1, 2)
+ZINC_SHORT(gemm_q6k_short_t8, 2, 1)
+ZINC_SHORT(gemm_q6k_short_t16, 2, 2)
+#undef ZINC_SHORT
+#undef ZINC_SHORT_V8
+#undef ZINC_SHORT_MACROS
+
 // Q8_0 weights are already signed int8. Pair them directly with the Q8_1
 // activation tile and keep only the per-32-value d multipliers around WMMA.
 template <unsigned NFRAG, unsigned BM = 128u>
@@ -16445,6 +16827,12 @@ extern "C" __global__ void gemm_q6k_wmma_i8() {}
 extern "C" __global__ void gemm_q4k_wmma_i8_m256() {}
 extern "C" __global__ void gemm_q5k_wmma_i8_m256() {}
 extern "C" __global__ void gemm_q6k_wmma_i8_m256() {}
+extern "C" __global__ void gemm_q4k_short_t8() {}
+extern "C" __global__ void gemm_q4k_short_t16() {}
+extern "C" __global__ void gemm_q5k_short_t8() {}
+extern "C" __global__ void gemm_q5k_short_t16() {}
+extern "C" __global__ void gemm_q6k_short_t8() {}
+extern "C" __global__ void gemm_q6k_short_t16() {}
 extern "C" __global__ void gemm_q4k_wmma_i8_t48() {}
 extern "C" __global__ void gemm_q4k_wmma_i8_t48_direct() {}
 extern "C" __global__ void gemm_q5k_wmma_i8_t48() {}
