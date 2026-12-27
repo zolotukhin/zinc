@@ -1980,7 +1980,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     };
     defer model.deinit();
     // One prompt takes one request slot, whatever --parallel says.
-    if (config.model_id) |id| suggestCompanions(id, &model, 1);
+    if (config.model_id) |id| suggestCompanions(id, &model);
     if (config.context_length == null) {
         max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory(), host_memory.available());
         const layout = if (model.config.architecture == .inkling2_loop) try inkling_model.Layout.read(&model.gguf_file) else null;
@@ -2439,7 +2439,7 @@ const AcceleratorResources = struct {
             log.info("{s} serves one request slot at {d} tokens; pass --parallel 2 or more for slots of {d} tokens each, or -c to choose", .{ @tagName(model.config.architecture), plan.context, native_fallback_context })
         else if (nslots == 1 and config.max_parallel != 1)
             log.warn("{s} serving uses one request slot, ignoring --parallel {d}", .{ @tagName(model.config.architecture), config.max_parallel });
-        if (entry.managed) suggestCompanions(entry.id, model, nslots);
+        if (entry.managed) suggestCompanions(entry.id, model);
         const engine = try allocator.create(cuda_serve_mod.ServeEngine);
         engine.* = cuda_serve_mod.ServeEngine.init(allocator, self.fwd.?, nslots, slot_ctx, eos, eot) catch |err| {
             allocator.destroy(engine);
@@ -2689,20 +2689,20 @@ fn fitDefaultContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes
 /// installed, as when an earlier version pulled the model. Nothing where none
 /// can run: Qwen4's needs one request slot and the whole model on the card,
 /// Muse Glimmer's only the packed engine.
-fn missingBlockDrafter(id: []const u8, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement, slots: u32) ?catalog_mod.DownloadArtifact {
+fn missingBlockDrafter(id: []const u8, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement) ?catalog_mod.DownloadArtifact {
     const drafts = if (cfg.architecture == .muse_glimmer)
         gpu.is_rocm and loader_cuda_mod.packsGlimmer(cfg)
     else
-        slots <= 1 and !placement.host_embeddings and placement.host_expert_start == null and placement.expert_cache_bytes == 0;
+        !placement.host_embeddings and placement.host_expert_start == null and placement.expert_cache_bytes == 0;
     if (!drafts) return null;
     return (catalog_mod.find(id) orelse return null).block_drafter;
 }
 
 /// Say how to get the block drafter and the picture encoder that `model` was
 /// installed without. Both run on ROCm only.
-fn suggestCompanions(id: []const u8, model: *const loader_cuda_mod.Model, slots: u32) void {
+fn suggestCompanions(id: []const u8, model: *const loader_cuda_mod.Model) void {
     if (!gpu.is_rocm) return;
-    const drafter = if (model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) null else missingBlockDrafter(id, model.config, model.placement, slots);
+    const drafter = if (model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) null else missingBlockDrafter(id, model.config, model.placement);
     const entry = catalog_mod.find(id) orelse return;
     const encoder = if (model.vision_path != null or host_io.getenv("ZINC_VISION_FILE") != null or !loader_cuda_mod.readsPictures(model.config)) null else entry.vision;
     if (drafter == null and encoder == null) return;
@@ -2716,24 +2716,22 @@ test "a managed model without its block drafter gets a hint where one can draft"
     const id = "qwen4-35b-a3b-q4k-m";
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
-    try std.testing.expectEqualStrings(catalog_mod.find(id).?.block_drafter.?.url, missingBlockDrafter(id, cfg, .{}, 1).?.url);
-    // The drafter needs one request slot and the whole model on the card.
-    try std.testing.expect(missingBlockDrafter(id, cfg, .{}, 2) == null);
-    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .host_embeddings = true }, 1) == null);
-    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .expert_cache_bytes = 1 << 30 }, 1) == null);
+    try std.testing.expectEqualStrings(catalog_mod.find(id).?.block_drafter.?.url, missingBlockDrafter(id, cfg, .{}).?.url);
+    // The drafter needs the whole model on the card.
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .host_embeddings = true }) == null);
+    try std.testing.expect(missingBlockDrafter(id, cfg, .{ .expert_cache_bytes = 1 << 30 }) == null);
     // Models without one, and files that are not in the catalog.
-    try std.testing.expect(missingBlockDrafter("qwen38-27b-q4k-m", cfg, .{}, 1) == null);
-    try std.testing.expect(missingBlockDrafter("my-model", cfg, .{}, 1) == null);
-    // Muse Glimmer's packed engine drafts in every slot, on a 16 GB card too.
+    try std.testing.expect(missingBlockDrafter("qwen38-27b-q4k-m", cfg, .{}) == null);
+    try std.testing.expect(missingBlockDrafter("my-model", cfg, .{}) == null);
+    // Muse Glimmer's packed engine drafts on a 16 GB card too.
     cfg.architecture = .muse_glimmer;
-    for ([_]u32{ 1, 8 }) |slots|
-        try std.testing.expectEqual(gpu.is_rocm, missingBlockDrafter("muse-glimmer-30b-q4k-m", cfg, .{ .host_embeddings = true }, slots) != null);
+    try std.testing.expectEqual(gpu.is_rocm, missingBlockDrafter("muse-glimmer-30b-q4k-m", cfg, .{ .host_embeddings = true }) != null);
 }
 
 /// The device memory left for the state of a loaded Qwen4: its expert cache and
 /// its block drafter still take theirs.
 fn freeBesideQwen4(model: *const loader_cuda_mod.Model, device: *const cuda_device_mod.CudaDevice) u64 {
-    const drafter: u64 = if (model.drafter_path != null) native_memory_estimate.qwen4_drafter_bytes else 0;
+    const drafter: u64 = if (model.drafter_path != null) native_memory_estimate.qwen4DrafterBytes(1) else 0;
     return device.freeMemory() -| model.placement.expert_cache_bytes -| drafter;
 }
 
@@ -5368,7 +5366,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         // And the slots a server would.
         if (!config.max_parallel_explicit and plan.kv == null)
             plan.slots = fitSlotCount(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory());
-        const drafter_bytes: u64 = if (companions.drafter and cfg.architecture == .qwen4 and plan.slots == 1) native_memory_estimate.qwen4_drafter_bytes else 0;
+        const drafter_bytes: u64 = if (companions.drafter and cfg.architecture == .qwen4) native_memory_estimate.qwen4DrafterBytes(plan.slots) else 0;
         const weights_bytes = inspection.weights_bytes + companions.nextn_bytes + drafter_bytes;
         const beside_weights = free -| weights_bytes;
         if (config.context_length == null and plan.slots == 1)

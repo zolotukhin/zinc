@@ -132,9 +132,7 @@ pub const BlockCount = struct {
         var expected: f32 = 1;
         var reach: f32 = 1;
         for (chance[0..@min(limit, chance.len)], 1..) |p, k| {
-            // The drafter is a little too sure of itself: a power of 1.5 of
-            // its chances predicts the accepted tokens best.
-            reach *= p * @sqrt(p);
+            reach *= likely(p);
             expected += reach;
             const rate = expected / (self.verify_ms[k] + self.draft_ms);
             if (rate > top_rate) {
@@ -148,11 +146,98 @@ pub const BlockCount = struct {
     /// Fold in a cycle that verified `k` drafts in `verify_ms`.
     pub fn observe(self: *BlockCount, k: u32, verify_ms: f32, draft_ms: f32) void {
         if (k == 0 or k > max_draft) return;
-        const ratio = std.math.clamp(verify_ms / self.verify_ms[k], 0.5, 2);
-        for (self.verify_ms[1..], 1..) |*ms, i| ms.* *= 1 + (ratio - 1) * @as(f32, if (i == k) alpha else alpha / 8);
-        self.draft_ms += (std.math.clamp(draft_ms, self.draft_ms / 2, self.draft_ms * 2) - self.draft_ms) * alpha;
+        timed(self.verify_ms[1..], k - 1, verify_ms);
+        timed((&self.draft_ms)[0..1], 0, draft_ms);
     }
 };
+
+/// Of several requests in one pass, how many of each one's proposals it
+/// verifies: the likeliest of all, as many as give the most expected tokens per
+/// millisecond.
+pub const PassCount = struct {
+    pub const max_requests = 8;
+    pub const max_rows = 8;
+
+    /// Running time of a pass (ms), by its requests and by its rows, one fewer
+    /// each; seeded from R9700 timings.
+    pass_ms: [max_requests][max_rows]f32 = seeds: {
+        var ms: [max_requests][max_rows]f32 = undefined;
+        for (&ms, 0..) |*of, others| for (of, [max_rows]f32{ 6.3, 7.1, 7.5, 8.3, 10.0, 10.6, 11.2, 11.8 }) |*m, one| {
+            m.* = one + 0.35 * @as(f32, @floatFromInt(others));
+        };
+        break :seeds ms;
+    },
+    /// Running time of a draft with so many sets of eight rows (ms).
+    draft_ms: [max_requests + 1]f32 = .{ 0, 0.75, 1.0, 1.3, 1.6, 1.9, 2.2, 2.5, 2.8 },
+
+    /// Who gets proposals, and how many.
+    pub const Block = struct {
+        requests: u32,
+        /// Rows of a request in the draft: 8, 4 or 2, one more than its proposals.
+        rows: u32,
+    };
+
+    /// The draft for a pass with room for `free` proposals, of which `requests`
+    /// requests want some. Eight rows cost 0.3 ms, so where few of them get into
+    /// the pass, several requests share them, and not all have their turn.
+    pub fn block(requests: u32, free: u32) Block {
+        if (2 * free >= 5 * requests) return .{ .requests = requests, .rows = 8 };
+        if (2 * free >= requests) return .{ .requests = @min(requests, free + 1), .rows = 4 };
+        return .{ .requests = @min(requests, 4), .rows = 2 };
+    }
+
+    /// `chances[i]` are those of request i's proposals; `counts[i]` receives how
+    /// many of them a pass of up to `most_rows` rows verifies. The draft had
+    /// `sets` sets of eight rows.
+    pub fn choose(self: *const PassCount, chances: []const []const f32, most_rows: u32, sets: u32, counts: []u32) void {
+        const n = chances.len;
+        var taken: [max_requests]u32 = @splat(0);
+        var reach: [max_requests]f32 = @splat(1);
+        var expected: f32 = @floatFromInt(n);
+        var top_rate: f32 = 0;
+        var pass_ms: f32 = 0;
+        for (n..@min(most_rows, max_rows) + 1) |rows| {
+            // One more row never makes a pass shorter, whatever was timed.
+            pass_ms = @max(pass_ms, self.pass_ms[n - 1][rows - 1]);
+            if (rows > n) {
+                var best: ?usize = null;
+                var best_reach: f32 = 0;
+                for (chances, taken[0..n], reach[0..n], 0..) |c, k, r, i| if (k < c.len and r * likely(c[k]) > best_reach) {
+                    best = i;
+                    best_reach = r * likely(c[k]);
+                };
+                const i = best orelse return;
+                taken[i] += 1;
+                reach[i] = best_reach;
+                expected += best_reach;
+            }
+            const rate = expected / (pass_ms + self.draft_ms[sets]);
+            if (rate <= top_rate) continue;
+            top_rate = rate;
+            @memcpy(counts, taken[0..n]);
+        }
+    }
+
+    /// Fold in a cycle: a draft of `sets` sets of eight rows, then a pass of
+    /// `rows` rows for `requests` requests.
+    pub fn observe(self: *PassCount, requests: u32, rows: u32, pass_ms: f32, sets: u32, draft_ms: f32) void {
+        timed(self.pass_ms[requests - 1][requests - 1 ..], rows - requests, pass_ms);
+        if (sets > 0) timed(self.draft_ms[1..], sets - 1, draft_ms);
+    }
+};
+
+/// The chance that a proposal holds where the drafter says `p`. It is a little
+/// too sure of itself: a power of 1.5 predicts the accepted tokens best.
+fn likely(p: f32) f32 {
+    return p * @sqrt(p);
+}
+
+/// Entry `i` of the running times `estimates` took `ms`. The others move by an
+/// eighth as much: what slows one count, a longer context, slows them all.
+fn timed(estimates: []f32, i: usize, ms: f32) void {
+    const ratio = std.math.clamp(ms / estimates[i], 0.5, 2);
+    for (estimates, 0..) |*e, k| e.* *= 1 + (ratio - 1) * @as(f32, if (k == i) alpha else alpha / 8);
+}
 
 test "the seeds pick three drafts, and probes alternate one more and one fewer" {
     var d: DraftCount = .{};
@@ -253,4 +338,48 @@ test "a block draft's count follows its chances" {
     for (0..200) |_| b.observe(3, 24, 1);
     try std.testing.expect(b.verify_ms[3] > 23 and b.verify_ms[7] > 11.8);
     try std.testing.expect(b.choose(&.{ 0.9, 0.8, 0.8, 0.3, 0.3, 0.3, 0.3 }, 7) < 3);
+}
+
+test "a pass takes the likeliest proposals of all its requests" {
+    const p: PassCount = .{};
+    var counts: [4]u32 = undefined;
+    // Two requests share eight rows: the sure one gets more of them.
+    p.choose(&.{ &@as([7]f32, @splat(1)), &.{ 0.6, 0.6, 0.6, 0.6 } }, 8, 2, counts[0..2]);
+    try std.testing.expectEqualSlices(u32, &.{ 6, 0 }, counts[0..2]);
+    p.choose(&.{ &@as([7]f32, @splat(0.95)), &@as([7]f32, @splat(0.95)) }, 8, 2, counts[0..2]);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 3 }, counts[0..2]);
+    // One that does not draft has its own row only.
+    p.choose(&.{ &.{}, &.{ 0.9, 0.9 }, &.{0.9} }, 8, 2, counts[0..3]);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 2, 1 }, counts[0..3]);
+    // Never more rows than there are, and none for hopeless drafts.
+    p.choose(&@as([4][]const f32, @splat(&@as([7]f32, @splat(1)))), 8, 4, &counts);
+    try std.testing.expectEqual(@as(u32, 4), counts[0] + counts[1] + counts[2] + counts[3]);
+    p.choose(&@as([4][]const f32, @splat(&@as([7]f32, @splat(0.05)))), 8, 4, &counts);
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, 0 }, &counts);
+}
+
+test "requests share a draft's rows where the pass has few to spare" {
+    // With passes of eight rows, by the number of requests, and of 16.
+    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 4 }, .{ 4, 4 }, .{ 4, 4 }, .{ 4, 2 }, .{ 4, 2 } }, 1..) |wanted, n| {
+        const b = PassCount.block(@intCast(n), @intCast(8 - n));
+        try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
+    }
+    for ([_][2]u32{ .{ 1, 8 }, .{ 2, 8 }, .{ 3, 8 }, .{ 4, 8 }, .{ 5, 4 }, .{ 6, 4 }, .{ 7, 4 }, .{ 8, 4 } }, 1..) |wanted, n| {
+        const b = PassCount.block(@intCast(n), @intCast(16 - n));
+        try std.testing.expectEqual(wanted, [2]u32{ b.requests, b.rows });
+    }
+}
+
+test "a pass's times move with what it took, and stay apart by its requests" {
+    var p: PassCount = .{};
+    const before = p;
+    for (0..200) |_| p.observe(2, 6, 20, 2, 3);
+    try std.testing.expectApproxEqAbs(@as(f32, 20), p.pass_ms[1][5], 0.1);
+    try std.testing.expectApproxEqAbs(@as(f32, 3), p.draft_ms[2], 0.1);
+    try std.testing.expect(p.pass_ms[1][1] > before.pass_ms[1][1] and p.draft_ms[1] > before.draft_ms[1]);
+    try std.testing.expectEqual(before.pass_ms[2], p.pass_ms[2]);
+    // Where six rows have become dear, fewer.
+    var counts: [2]u32 = undefined;
+    p.choose(&.{ &.{ 0.9, 0.8, 0.8 }, &.{ 0.9, 0.8, 0.8 } }, 8, 2, &counts);
+    try std.testing.expect(counts[0] + counts[1] < 4);
 }

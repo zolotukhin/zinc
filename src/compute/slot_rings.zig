@@ -12,18 +12,22 @@
 //! This file is the positions' arithmetic; ForwardCuda owns the buffers.
 const std = @import("std");
 
-/// Most consecutive rows of one slot in a pass: its token and a draft.
-pub const slot_tokens_max: u32 = 2;
+/// Most consecutive rows of one slot in a pass: its token and its drafts.
+pub const slot_tokens_max: u32 = 8;
 /// Rows of a slot's convolution ring: the inputs a pass reads (the last three)
 /// and those it writes.
 pub const conv_rows: u32 = 3 + slot_tokens_max;
 /// Rows of a slot's vector ring.
-pub const vec_rows: u32 = 8;
+pub const vec_rows: u32 = 16;
 /// Most rows a step can replay (ZINC_SSM_REPLAY_MAX in kernels.cu).
-pub const replay_max: u32 = 7;
+pub const replay_max: u32 = 8;
 /// Rows that may be pending after a pass, so that the next one can replay them
 /// all and still has room for its own.
 const pending_max: u32 = @min(replay_max, vec_rows - slot_tokens_max);
+comptime {
+    // A pass that stores the state leaves all its own rows pending.
+    std.debug.assert(pending_max >= slot_tokens_max);
+}
 
 /// One slot's place in the rings. Not `on`: its state is the ordinary one.
 pub const Ring = struct {
@@ -55,11 +59,11 @@ pub const Ring = struct {
         return .{ .pos = pos, .tokens = tokens, .replay = replay, .store = store, .home = self.home(pos, conv_off) };
     }
 
-    /// The last token was a wrong draft. The next step replays the ones
-    /// before it, and writes over its rows.
-    pub fn reject(self: *Ring) void {
-        std.debug.assert(self.on and self.next > self.enter);
-        self.next -= 1;
+    /// The last `drafts` tokens were wrong. The next step replays the ones
+    /// before them, and writes over their rows.
+    pub fn reject(self: *Ring, drafts: u32) void {
+        std.debug.assert(self.on and self.next >= self.enter + drafts);
+        self.next -= drafts;
     }
 
     /// Where the convolution finds the three inputs before `pos`.
@@ -147,14 +151,14 @@ test "a step replays exactly the accepted tokens since the stored state, whateve
     }
 }
 
-test "one-token passes store every sixth, spread over the layers" {
+test "one-token passes store every eighth, spread over the layers" {
     var ring = Ring.begin(40);
     var bases: [30]u32 = @splat(40);
     for (0..60) |p| {
         const pos: u32 = 40 + @as(u32, @intCast(p));
         var stores: u32 = 0;
         for (&bases, 0..) |*base, layer| stores += @intFromBool(ring.step(base, pos, 1, @intCast(layer), 0).store);
-        if (p >= pending_max) try std.testing.expectEqual(@as(u32, 30 / pending_max), stores);
+        if (p >= pending_max) try std.testing.expect(stores == 30 / pending_max or stores == 30 / pending_max + 1);
         ring.next = pos + 1;
     }
 }

@@ -192,7 +192,7 @@ loading and peaks at 31.5 GiB on the 32 GB R9700.
 Since 0.6.0, `-c 1048576` gives it the whole window it was trained for, and builds
 from `main` after 0.6.0 do so by default. The cache of the first 262,144 tokens
 stays on the card, and longer conversations keep the rest in system memory, up to
-9.3 GiB of it
+9.3 GiB of it (8.4 in builds after 0.6.0)
 ([details](docs/ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
 
 Time to read a prompt with `-c 1048576`, and tokens per second for a greedy reply

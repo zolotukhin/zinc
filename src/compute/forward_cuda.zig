@@ -1539,8 +1539,10 @@ const Q4Mtp = struct {
     ple_snap: CudaBuffer,
     /// The MTP head's adaptive draft count (its estimates outlive requests).
     adapt: qwen4_draft_count.DraftCount = .{},
-    /// How many of the block drafter's proposals to verify (`dflash`).
+    /// How many of the block drafter's proposals to verify (`dflash`), for one
+    /// request and for several in a pass.
     block: qwen4_draft_count.BlockCount = .{},
+    pass: qwen4_draft_count.PassCount = .{},
     /// ZINC_MTP_ADAPT_LOG=1: print every MTP head cycle's draft count,
     /// acceptance and time, and the estimates every 32 cycles, to stderr.
     adapt_log: bool = false,
@@ -1548,12 +1550,7 @@ const Q4Mtp = struct {
     /// cycle positions; prompt lookup drafts from them.
     history: std.ArrayList(u32) = .empty,
     history_ok: bool = false,
-    /// Prompt-lookup drafts per cycle, from the run of copied tokens.
-    lookup: LookupRun = .{},
-    /// Consecutive lookup cycles that accepted nothing, and cycles left
-    /// before lookup is tried again after two of them.
-    lookup_misses: u32 = 0,
-    lookup_cooldown: u32 = 0,
+    copies: CopyRun = .{},
     lookup_cycles: u32 = 0,
     lookup_drafted: u32 = 0,
     lookup_accepted: u32 = 0,
@@ -1575,14 +1572,11 @@ const Q4Mtp = struct {
         for (self.history.items) |*id| if (isPicture(id.*)) {
             id.* = picture;
         };
-        self.lookup = .{};
-        self.lookup_misses = 0;
-        self.lookup_cooldown = 0;
+        self.copies = .{};
     }
 
-    /// Record `seed` at `pos` and, when the history's suffix occurred
-    /// earlier at least q4_lookup_min_len tokens long, write what followed it
-    /// to `out` (at most `limit` tokens, through the first EOS).
+    /// Record `seed` at `pos` and copy drafts for the tokens after it
+    /// (CopyRun.propose).
     /// @returns The number of drafts written; 0 means draft with the MTP head.
     fn lookupDrafts(self: *Q4Mtp, allocator: std.mem.Allocator, seed: u32, pos: u32, limit: u32, eos_id: u32, out: []u32) u32 {
         if (!self.history_ok or self.history.items.len != pos) {
@@ -1593,42 +1587,15 @@ const Q4Mtp = struct {
             self.history_ok = false;
             return 0;
         };
-        if (!envFlag("ZINC_MTP_LOOKUP", true)) return 0;
-        if (self.lookup_cooldown > 0) {
-            self.lookup_cooldown -= 1;
-            return 0;
-        }
-        const match = prompt_lookup.findSuffixMatch(self.history.items, q4_lookup_min_len, 32, q4_lookup_window) orelse return 0;
-        // ZINC_MTP_LOOKUP_MAX=7 keeps every verify on the bit-identical
-        // multi-token decode kernels; longer ones run prefill's.
-        const cap = @max(@as(u32, 1), envU32("ZINC_MTP_LOOKUP_MAX", mtp_max_draft));
-        const n = @min(limit, self.lookup.drafts, cap, @as(u32, @intCast(out.len)));
-        _ = prompt_lookup.copyContinuation(self.history.items, match, out[0..n]);
-        for (out[0..n], 0..) |t, i| if (t == eos_id) return @intCast(i + 1);
-        return n;
+        return self.copies.propose(self.history.items, limit, eos_id, out);
     }
 
-    /// Commit a cycle's accepted drafts; for a lookup cycle of `drafted`
-    /// tokens, adjust the next one's draft count and back off after repeated
-    /// misses.
+    /// Commit a cycle's accepted drafts; `lookup`: they were copies.
     fn commitDrafts(self: *Q4Mtp, allocator: std.mem.Allocator, accepted: []const u32, lookup: bool, drafted: u32) void {
         if (self.history_ok) self.history.appendSlice(allocator, accepted) catch {
             self.history_ok = false;
         };
-        if (!lookup) {
-            self.lookup.stop();
-            return;
-        }
-        self.lookup.commit(drafted, @intCast(accepted.len));
-        if (accepted.len > 0) {
-            self.lookup_misses = 0;
-        } else {
-            self.lookup_misses += 1;
-            if (self.lookup_misses >= 2) {
-                self.lookup_misses = 0;
-                self.lookup_cooldown = 16;
-            }
-        }
+        self.copies.commit(lookup, drafted, @intCast(accepted.len));
     }
 
     fn deinit(self: *Q4Mtp, allocator: std.mem.Allocator) void {
@@ -1636,6 +1603,50 @@ const Q4Mtp = struct {
         inline for (.{ &self.ehin, &self.pending, &self.target, &self.zero, &self.ple_snap }) |b| buffer.freeBuffer(b);
         self.history.deinit(allocator);
         freeStateRow(allocator, &self.snap_rec, &self.snap_conv);
+    }
+};
+
+/// Drafts copied from where the last tokens of a text stood in it before.
+const CopyRun = struct {
+    /// Drafts per cycle, from the run of copied tokens.
+    lookup: LookupRun = .{},
+    /// Consecutive cycles whose copies were all wrong, and the cycles left
+    /// before copying is tried again after two of them.
+    misses: u32 = 0,
+    cooldown: u32 = 0,
+
+    /// When the end of `text` occurred in it before, at least
+    /// q4_lookup_min_len tokens long, write what followed it there to `out`:
+    /// at most `limit` tokens, through the first EOS and short of a picture.
+    /// @returns The number of drafts written.
+    fn propose(self: *CopyRun, text: []const u32, limit: u32, eos_id: u32, out: []u32) u32 {
+        if (!envFlag("ZINC_MTP_LOOKUP", true)) return 0;
+        if (self.cooldown > 0) {
+            self.cooldown -= 1;
+            return 0;
+        }
+        const match = prompt_lookup.findSuffixMatch(text, q4_lookup_min_len, 32, q4_lookup_window) orelse return 0;
+        // ZINC_MTP_LOOKUP_MAX=7 keeps every verify on the bit-identical
+        // multi-token decode kernels; longer ones run prefill's.
+        const cap = @max(@as(u32, 1), envU32("ZINC_MTP_LOOKUP_MAX", mtp_max_draft));
+        const n = @min(limit, self.lookup.drafts, cap, @as(u32, @intCast(out.len)));
+        _ = prompt_lookup.copyContinuation(text, match, out[0..n]);
+        for (out[0..n], 0..) |t, i| {
+            if (isPicture(t)) return @intCast(i);
+            if (t == eos_id) return @intCast(i + 1);
+        }
+        return n;
+    }
+
+    /// A cycle ended. If it verified `drafted` copies, of which `accepted` were
+    /// right, set the next one's count, and pause after repeated misses.
+    fn commit(self: *CopyRun, copied: bool, drafted: u32, accepted: u32) void {
+        if (!copied) return self.lookup.stop();
+        self.lookup.commit(drafted, accepted);
+        self.misses = if (accepted > 0) 0 else self.misses + 1;
+        if (self.misses < 2) return;
+        self.misses = 0;
+        self.cooldown = 16;
     }
 };
 
@@ -1997,7 +2008,8 @@ const q4_slot_rows: u32 = 1 + q4_backlog_rows;
 /// it. So the pass keeps both in the slots' backlogs (`keepSlotRows`), which
 /// run through the block many rows at a time (`drainSlotBacklog`), at the
 /// latest when the slot drafts again: alone, or with the other requests
-/// (`slotDraftCycle`).
+/// (`slotDraftCycle`). The block drafter needs none of this: it keeps a text for
+/// every slot itself.
 const Q4SlotDrafts = struct {
     /// [slots][q4_slot_rows]: residual rows of hc * n_embd values and their
     /// tokens (Q4SlotDraft.rows).
@@ -2009,13 +2021,19 @@ const Q4SlotDrafts = struct {
     view_rows: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
     view_ids: [q4_max_slots]CudaBuffer = @splat(.{ .handle = null, .size = 0 }),
     slot: [q4_max_slots]Q4SlotDraft = @splat(.{}),
+    /// Drafts copied from each slot's own text, in passes of several slots.
+    copies: [q4_max_slots]CopyRun = @splat(.{}),
+    /// Counts the block drafter's cycles: not every request drafts in each.
+    turn: u32 = 0,
     /// The slot whose request Q4Mtp's history and MtpState's draft vocabulary
     /// describe, and the tokens they have seen of it.
     history_slot: ?u32 = null,
     history_len: u32 = 0,
 
+    /// `width`: a residual row's values, or 0 where the block drafter drafts.
     fn init(ctx: ?*shim.CudaCtx, n: u32, width: u32) !Q4SlotDrafts {
         var self: Q4SlotDrafts = .{};
+        if (width == 0) return self;
         errdefer self.deinit();
         const row = @as(usize, width) * @sizeOf(f32);
         try Q4Slots.split(ctx, n, q4_slot_rows * row, &self.rows, &self.view_rows, 0, 1);
@@ -2275,6 +2293,12 @@ const Q4OpenPass = struct {
     saved_tc: bool,
     saved_tc_forced: bool,
     saved_tc_min_t: u32,
+
+    /// Whether some of its rows are drafts: a slot has several rows then.
+    fn drafts(self: *const Q4OpenPass) bool {
+        for (self.rows[1..self.B], self.rows[0 .. self.B - 1]) |row, before| if (row.slot == before.slot) return true;
+        return false;
+    }
 };
 
 /// A Qwen4 slot pass recorded to its end: `done` completes once its tokens
@@ -4801,7 +4825,7 @@ pub const ForwardCuda = struct {
     /// ZINC_SLOT_MTP_REQUESTS=N lowers it; 1 leaves drafting to a request that
     /// decodes alone.
     pub const slot_draft_requests = 6;
-    /// Most drafts in such a pass.
+    /// Most drafts of the MTP head in such a pass, one for each request.
     const slot_drafts = qwen4_cuda.rows_max / 2;
 
     /// One request of slotDraftCycle.
@@ -4810,20 +4834,21 @@ pub const ForwardCuda = struct {
         prompt_len: u32,
         /// Its reply so far. No pass has decoded the last token yet.
         output: []const u32,
-        /// Whether it wants its next token drafted, and has room for two.
-        draft: bool,
+        /// Most drafts it has a use for, beside its next token; 0 where it
+        /// wants none.
+        drafts: u32,
 
         fn position(self: *const SlotDraftRequest) u32 {
             return self.prompt_len + @as(u32, @intCast(self.output.len)) - 1;
         }
     };
 
-    /// What slotDraftCycle decoded for a request: its next token, and the one
-    /// after it where the draft was right.
+    /// What slotDraftCycle decoded for a request: its next token, and those
+    /// after it as far as the drafts were right.
     pub const SlotDraftTokens = struct {
-        tokens: [2]u32 = @splat(0),
+        tokens: [slot_rings.slot_tokens_max]u32 = @splat(0),
         n: u32 = 1,
-        drafted: bool = false,
+        drafted: u32 = 0,
     };
 
     /// Whether slotDraftCycle can draft for one of `requests`, or more.
@@ -4831,76 +4856,206 @@ pub const ForwardCuda = struct {
         const s = self.q4_slots orelse return false;
         if (requests.len < 2 or requests.len > @min(slot_draft_requests, envU32("ZINC_SLOT_MTP_REQUESTS", slot_draft_requests))) return false;
         if (s.rings == null or s.drafts == null or self.mtp == null or self.embedRowsGather() == null) return false;
-        for (requests) |*r| if (self.slotDrafts(r)) return true;
+        for (requests) |*r| if (self.slotDrafts(r) > 0) return true;
         return false;
     }
 
-    fn slotDrafts(self: *const ForwardCuda, r: *const SlotDraftRequest) bool {
-        const s = self.q4_slots.?;
-        const pos = r.position();
-        // QSA's first selecting row reads keys that the last dense row would
-        // store after it in the same pass.
-        return r.draft and pos + 1 < s.ctx and s.drafts.?.slot[r.slot].reaches(pos) and self.q4.?.qsaSelects(pos) == self.q4.?.qsaSelects(pos + 1);
+    /// Whether `slot` can draft for its token at `pos`. The block drafter can
+    /// wherever it stands; the MTP head must have seen the tokens before it.
+    fn slotReaches(self: *const ForwardCuda, slot: u32, pos: u32) bool {
+        const d = &self.q4_slots.?.drafts.?.slot[slot];
+        return if (self.dflash != null) d.ready else d.reaches(pos);
     }
 
-    /// Decode the next token of each of `requests` in one pass, and the token
-    /// after it for each whose draft proves right: such a request has two rows
-    /// in the pass, its last token and the draft. The first of `requests` that
-    /// can draft do, as many as the pass has rows for. A request's tokens are
-    /// the ones it gets alone. A wrong draft costs its slot nothing: the
-    /// recurrent state is in the rings (Q4SlotRings), where the next pass passes
-    /// it over.
-    pub fn slotDraftCycle(self: *ForwardCuda, requests: []const SlotDraftRequest, out: []SlotDraftTokens) !void {
+    /// Most drafts that a pass can verify for this request.
+    fn slotDrafts(self: *const ForwardCuda, r: *const SlotDraftRequest) u32 {
+        const s = self.q4_slots.?;
+        const st = &self.q4.?;
+        const pos = r.position();
+        if (!self.slotReaches(r.slot, pos)) return 0;
+        const most: u32 = if (self.dflash != null) @min(qwen4_dflash.max_drafts, slot_rings.slot_tokens_max - 1) else 1;
+        var n = @min(r.drafts, most, s.ctx - 1 - pos);
+        // QSA's first selecting row reads keys that the last dense row would
+        // store after it in the same pass.
+        while (n > 0 and st.qsaSelects(pos) != st.qsaSelects(pos + n)) n -= 1;
+        return n;
+    }
+
+    /// Decode the next token of each of `requests` in one pass, and the tokens
+    /// after it as far as its drafts prove right: a request's rows in the pass
+    /// are its last token and its drafts. Where the pass has too few rows, the
+    /// first of `requests` that can draft do. A request's tokens are the ones it
+    /// gets alone. A wrong draft costs its slot nothing: the recurrent state is
+    /// in the rings (Q4SlotRings), where the next pass passes it over. `eos_id`:
+    /// nothing is drafted after it.
+    pub fn slotDraftCycle(self: *ForwardCuda, requests: []const SlotDraftRequest, eos_id: u32, out: []SlotDraftTokens) !void {
         const s = self.q4_slots orelse return error.SlotStateNotAllocated;
         std.debug.assert(requests.len <= slot_draft_requests and out.len == requests.len);
         if (self.q4_open != null or self.q4_inflight != null) return error.SlotPassRunning;
         errdefer self.slotPassAbort();
         self.directLaunches(true);
-        var timer = try host_io.Timer.start();
         // A drafting cycle of one request may have left its state elsewhere.
         try self.homeQ4Slot(.keep);
+        // As slotPassBegin: these rows may overwrite a checkpoint's.
+        for (requests) |*r| if (s.prompt_caches[r.slot]) |*cache| {
+            if (r.position() < cache.tokens.len) cache.valid = false;
+        };
+        if (self.dflash != null) return self.slotBlockCycle(requests, eos_id, out);
 
-        var tokens: [q4_max_slots]u32 = undefined;
-        var positions: [q4_max_slots]u32 = undefined;
-        var slots: [q4_max_slots]u32 = undefined;
-        var first: [slot_draft_requests]u32 = undefined;
-        var B: u32 = 0;
+        var timer = try host_io.Timer.start();
+        var pass: SlotDraftPass = .{};
         var free = qwen4_cuda.rows_max - @as(u32, @intCast(requests.len));
-        for (requests, out, first[0..requests.len]) |*r, *o, *row| {
-            o.* = .{ .drafted = free > 0 and self.slotDrafts(r) };
-            free -= @intFromBool(o.drafted);
-            row.* = B;
-            for (0..if (o.drafted) 2 else 1) |k| {
-                tokens[B] = r.output[r.output.len - 1];
-                positions[B] = r.position() + @as(u32, @intCast(k));
-                slots[B] = r.slot;
-                B += 1;
-            }
-            // As slotPassBegin: these rows may overwrite a checkpoint's.
-            if (s.prompt_caches[r.slot]) |*cache| if (r.position() < cache.tokens.len) {
-                cache.valid = false;
-            };
+        for (requests, out) |*r, *o| {
+            o.* = .{ .drafted = @min(free, self.slotDrafts(r)) };
+            free -= o.drafted;
+            pass.add(r, (&[1]u32{0})[0..o.drafted]); // q4SlotDraftTokens fills it in
         }
-        try self.q4SlotDraftTokens(requests, out, first[0..requests.len], &tokens);
+        try self.q4SlotDraftTokens(requests, out, pass.first[0..requests.len], &pass.tokens);
+        const draft_ns = timer.read();
+        try self.runSlotDraftPass(&pass, requests, out);
+        if (self.mtp.?.q4.?.adapt_log) pass.log(out, draft_ns, timer.read());
+    }
+
+    /// slotDraftCycle with the block drafter: it proposes tokens for several
+    /// requests in the same launches and says how likely each is. The pass
+    /// takes the likeliest of all, as many as pay for their rows. A request
+    /// whose text repeats itself has drafts copied from there.
+    fn slotBlockCycle(self: *ForwardCuda, requests: []const SlotDraftRequest, eos_id: u32, out: []SlotDraftTokens) !void {
+        const dr = &self.q4_slots.?.drafts.?;
+        const df = &self.dflash.?;
+        const q = &self.mtp.?.q4.?;
+        const n = requests.len;
+        var timer = try host_io.Timer.start();
+        const Proposals = struct {
+            tokens: [qwen4_dflash.max_drafts]u32 = undefined,
+            chance: [qwen4_dflash.max_drafts]f32 = undefined,
+            n: u32 = 0,
+            copied: bool = false,
+        };
+        var proposed: [slot_draft_requests]Proposals = @splat(.{});
+        var copies: [slot_draft_requests]Proposals = @splat(.{});
+        var limits: [slot_draft_requests]u32 = undefined;
+        // The requests that want the drafter's proposals.
+        var asks: [slot_draft_requests]usize = undefined;
+        var n_asks: u32 = 0;
+        var free = qwen4_cuda.rows_max - @as(u32, @intCast(n));
+        for (requests, 0..) |*r, i| {
+            limits[i] = self.slotDrafts(r);
+            if (limits[i] == 0) continue;
+            const run = &dr.copies[r.slot];
+            const c = &copies[i];
+            c.copied = true;
+            c.n = run.propose(df.textTo(r.slot, r.position(), r.output[r.output.len - 1]), limits[i], eos_id, &c.tokens);
+            c.chance = @splat(if (run.lookup.trusted()) 0.98 else 0.95);
+            if (c.n > 0 and run.lookup.trusted()) {
+                proposed[i] = c.*;
+                free -|= c.n;
+                continue;
+            }
+            asks[n_asks] = i;
+            n_asks += 1;
+        }
+        var sets: u32 = 0;
+        if (n_asks > 0 and free > 0) {
+            const draft = qwen4_draft_count.PassCount.block(n_asks, free);
+            var seeds: [slot_draft_requests]qwen4_dflash.Seed = undefined;
+            var of: [slot_draft_requests]usize = undefined;
+            var vocab_rows: u32 = 0;
+            for (seeds[0..draft.requests], of[0..draft.requests], 0..) |*seed, *i, k| {
+                i.* = asks[(dr.turn + k) % n_asks];
+                const r = &requests[i.*];
+                seed.* = .{ .slot = r.slot, .position = r.position(), .token = r.output[r.output.len - 1] };
+                vocab_rows = @max(vocab_rows, dr.slot[r.slot].vocabAt(r.prompt_len, r.output).draftRows());
+            }
+            dr.turn +%= 1;
+            // What MtpState follows is one request's text no longer.
+            dr.history_slot = null;
+            try self.q4BlockDrafts(seeds[0..draft.requests], draft.rows, vocab_rows);
+            sets = df.sets();
+            for (of[0..draft.requests], seeds[0..draft.requests], 0..) |i, seed, k| {
+                const p = &proposed[i];
+                p.n = @min(df.pick(k, seed.token, &p.tokens, &p.chance), limits[i]);
+                if (std.mem.indexOfScalar(u32, p.tokens[0..p.n], eos_id)) |end| p.n = @intCast(end + 1);
+                // Until a cycle has had every copy accepted, the drafter must
+                // agree with the first one: a stray match then costs nothing.
+                if (copies[i].n > 0 and copies[i].tokens[0] == p.tokens[0]) p.* = copies[i];
+            }
+        }
         const draft_ns = timer.read();
 
-        var next: [q4_max_slots]u32 = undefined;
-        try self.q4PassBegin(.{ .host = tokens[0..B] }, positions[0..B], slots[0..B]);
-        try self.q4PassContinue(tokens[0..B]);
-        try self.q4PassFinish(next[0..B]);
-        if (logitsHashOn()) try self.logPassHashes(positions[0..B], slots[0..B], next[0..B]);
-        for (requests, out, first[0..requests.len]) |*r, *o, row| {
-            o.tokens[0] = next[row];
-            if (!o.drafted) continue;
-            if (next[row] == tokens[row + 1]) {
-                o.tokens[1] = next[row + 1];
-                o.n = 2;
-            } else try self.rejectSlotRow(r.slot, row + 1);
+        var chances: [slot_draft_requests][]const f32 = undefined;
+        for (chances[0..n], proposed[0..n]) |*c, *p| c.* = p.chance[0..p.n];
+        var counts: [slot_draft_requests]u32 = undefined;
+        q.pass.choose(chances[0..n], qwen4_cuda.rows_max, sets, counts[0..n]);
+        const fixed = envU32("ZINC_MTP_DRAFTS", 0);
+        if (fixed > 0) {
+            var room = qwen4_cuda.rows_max - @as(u32, @intCast(n));
+            for (counts[0..n], proposed[0..n]) |*count, p| {
+                count.* = @min(fixed, p.n, room);
+                room -= count.*;
+            }
         }
-        if (self.mtp.?.q4.?.adapt_log) {
+        var pass: SlotDraftPass = .{};
+        for (requests, out, proposed[0..n], counts[0..n]) |*r, *o, *p, count| {
+            o.* = .{ .drafted = count };
+            pass.add(r, p.tokens[0..count]);
+        }
+        try self.runSlotDraftPass(&pass, requests, out);
+        if (pass.B > n) df.closeTaps();
+        const ns = timer.read();
+        for (requests, out, proposed[0..n]) |*r, o, p| {
+            if (o.drafted > 0) dr.copies[r.slot].commit(p.copied, o.drafted, o.n - 1);
+        }
+        q.pass.observe(@intCast(n), pass.B, @as(f32, @floatFromInt(ns - draft_ns)) / 1e6, sets, @as(f32, @floatFromInt(draft_ns)) / 1e6);
+        if (q.adapt_log) pass.log(out, draft_ns, ns);
+    }
+
+    /// The rows of a pass with drafts: for each request its last token, then
+    /// its drafts.
+    const SlotDraftPass = struct {
+        tokens: [q4_max_slots]u32 = undefined,
+        positions: [q4_max_slots]u32 = undefined,
+        slots: [q4_max_slots]u32 = undefined,
+        B: u32 = 0,
+        /// Each request's first row.
+        first: [slot_draft_requests]u32 = undefined,
+        requests: u32 = 0,
+
+        fn add(self: *SlotDraftPass, r: *const SlotDraftRequest, drafts: []const u32) void {
+            self.first[self.requests] = self.B;
+            self.requests += 1;
+            for (0..1 + drafts.len) |k| {
+                self.tokens[self.B] = if (k == 0) r.output[r.output.len - 1] else drafts[k - 1];
+                self.positions[self.B] = r.position() + @as(u32, @intCast(k));
+                self.slots[self.B] = r.slot;
+                self.B += 1;
+            }
+        }
+
+        fn log(self: *const SlotDraftPass, out: []const SlotDraftTokens, draft_ns: u64, ns: u64) void {
             var kept: u32 = 0;
             for (out) |o| kept += o.n;
-            std.debug.print("mtp-slots requests={d} rows={d} tokens={d} draft_ms={d:.3} ms={d:.3}\n", .{ requests.len, B, kept, @as(f32, @floatFromInt(draft_ns)) / 1e6, @as(f32, @floatFromInt(timer.read())) / 1e6 });
+            std.debug.print("mtp-slots requests={d} rows={d} tokens={d} draft_ms={d:.3} ms={d:.3}\n", .{ self.requests, self.B, kept, @as(f32, @floatFromInt(draft_ns)) / 1e6, @as(f32, @floatFromInt(ns)) / 1e6 });
+        }
+    };
+
+    /// Run the pass, and keep of each request's drafts those that are the
+    /// target's own tokens, up to the first that is not.
+    fn runSlotDraftPass(self: *ForwardCuda, pass: *const SlotDraftPass, requests: []const SlotDraftRequest, out: []SlotDraftTokens) !void {
+        const B = pass.B;
+        const tokens = pass.tokens[0..B];
+        var next: [q4_max_slots]u32 = undefined;
+        try self.q4PassBegin(.{ .host = tokens }, pass.positions[0..B], pass.slots[0..B]);
+        try self.q4PassContinue(tokens);
+        try self.q4PassFinish(next[0..B]);
+        if (logitsHashOn()) try self.logPassHashes(pass.positions[0..B], pass.slots[0..B], next[0..B]);
+        for (requests, out, pass.first[0..requests.len]) |*r, *o, row| {
+            o.n = 1;
+            while (o.n <= o.drafted and next[row + o.n - 1] == tokens[row + o.n]) o.n += 1;
+            @memcpy(o.tokens[0..o.n], next[row..][0..o.n]);
+            if (o.n <= o.drafted) try self.rejectSlotRows(r.slot, row, o.n, o.drafted + 1 - o.n);
+            // A pass without drafts has told the drafter already.
+            if (self.dflash) |*df| if (B > requests.len) df.keepTaps(r.slot, tokens[row..][0..o.n]);
         }
     }
 
@@ -4924,7 +5079,7 @@ pub const ForwardCuda = struct {
         var vocab: [slot_drafts]mtp_draft_vocab.DraftVocab = undefined;
         var n: u32 = 0;
         for (requests, out, first) |*r, o, row| {
-            if (!o.drafted) continue;
+            if (o.drafted == 0) continue;
             const sd = &dr.slot[r.slot];
             if (!together or sd.waiting() > 1) try self.drainSlotBacklog(r.slot);
             self.host_tok_rows[n] = tokens[row];
@@ -4975,7 +5130,7 @@ pub const ForwardCuda = struct {
         self.drainPending();
         try self.checkExecution();
         var k: u32 = 0;
-        for (out, first) |o, row| if (o.drafted) {
+        for (out, first) |o, row| if (o.drafted > 0) {
             tokens[row + 1] = self.host_preds[k];
             k += 1;
         };
@@ -5037,22 +5192,23 @@ pub const ForwardCuda = struct {
         return cmd;
     }
 
-    /// Row `row` of the last pass decoded a wrong draft, its slot's newest
-    /// token: the slot stands where it did before it. Its K/V and indexer keys
-    /// stay until the token at that position overwrites them.
-    fn rejectSlotRow(self: *ForwardCuda, slot: u32, row: u32) !void {
+    /// Of the last pass's rows for `slot`, which start at `row`, the `kept` first
+    /// ones hold and the `wrong` ones after them were drafts of other tokens:
+    /// the slot stands where it did before those. Their K/V and indexer keys
+    /// stay until the tokens at their positions overwrite them.
+    fn rejectSlotRows(self: *ForwardCuda, slot: u32, row: u32, kept: u32, wrong: u32) !void {
         const s = self.q4_slots.?;
         const st = &self.q4.?;
         const rings = &s.rings.?;
-        rings.slot[slot].reject();
-        s.drafts.?.slot[slot].rejected();
+        rings.slot[slot].reject(wrong);
+        if (self.dflash == null) s.drafts.?.slot[slot].rejected();
         if (st.ple == null) return;
-        // The history from before the pass, and the slot's row before this one.
+        // The history from before the pass, and the slot's rows that hold.
         const width = @as(usize, self.q4MtpWidth()) * @sizeOf(f32);
-        var normed = try buffer.aliasBuffer(&st.batch.?.ple_normed, (row - 1) * width, width);
+        var normed = try buffer.aliasBuffer(&st.batch.?.ple_normed, row * width, kept * width);
         defer buffer.freeBuffer(&normed);
         var cmd = try command.beginCommand(self.ctx);
-        st.pleRewindRows(&cmd, &normed, &rings.view_ple_before[slot], &s.view_ple_conv[slot], 1);
+        st.pleRewindRows(&cmd, &normed, &rings.view_ple_before[slot], &s.view_ple_conv[slot], kept);
         self.submit(cmd);
     }
 
@@ -5062,6 +5218,7 @@ pub const ForwardCuda = struct {
     /// requests must fail.
     pub fn slotPassAbort(self: *ForwardCuda) void {
         if (self.q4_open != null) self.q4PassClose();
+        if (self.dflash) |*df| df.dropTaps();
         if (self.q4_inflight) |*f| {
             if (f.done) |*done| done.wait();
             self.q4_inflight = null;
@@ -5227,8 +5384,21 @@ pub const ForwardCuda = struct {
         const st = &self.q4.?;
         const b = &self.batch.?;
         const sc = &st.batch.?;
+        if (self.dflash) |*df| {
+            // The block drafter learns every slot's tokens from its passes.
+            var tapped: [q4_max_slots]qwen4_dflash.Row = undefined;
+            for (tapped[0..B], open.rows[0..B]) |*to, row| to.* = .{ .slot = row.slot, .position = row.pos };
+            var taps = try command.beginCommand(ctx);
+            try df.openTaps(&taps, tapped[0..B]);
+            self.submit(taps);
+        }
         var L = open.resume_layer;
         while (L < d.n_layers) : (L += 1) try self.q4PassLayer(L, tokens, b, sc);
+        // Of a pass with drafts, slotBlockCycle knows later which ones hold.
+        if (self.dflash) |*df| if (!open.drafts()) {
+            for (open.rows[0..B], tokens) |row, token| df.keepTaps(row.slot, &.{token});
+            df.closeTaps();
+        };
         // Each row samples with its own slot's sampler, or takes the argmax.
         var samplers: [q4_max_slots]?*candidate_sampler.Sampler = @splat(null);
         var any_sampled = false;
@@ -5273,6 +5443,7 @@ pub const ForwardCuda = struct {
     /// head's launches: the first of them waited for the last layer, so the
     /// streams are final when this one starts beside the rest.
     fn keepSlotRows(self: *ForwardCuda, cmd: *command.CudaCommand, sc: *const qwen4_cuda.Scratch, tokens: []const u32) void {
+        if (self.dflash != null) return;
         const dr = if (self.q4_slots.?.drafts) |*dr| dr else return;
         var push: qwen4_cuda.KeepRowsPush = .{ .width = self.q4MtpWidth(), .cap = q4_slot_rows };
         for (self.q4_rows, tokens, 0..) |row, token, r| {
@@ -5389,7 +5560,7 @@ pub const ForwardCuda = struct {
             seen |= bit;
         } else true;
         const s = self.q4_slots.?;
-        // A slot's second row is a draft: rejectSlotRow goes back to this.
+        // A slot's further rows are drafts: rejectSlotRows goes back to this.
         if (t.n < B) if (s.rings) |*rings| self.copyDispatch(&cmd, &s.ple_conv, &rings.ple_before, s.n * st.pleStateLen());
         if (together and self.use_ple_rows) {
             st.pleConvRowsDispatch(&cmd, sc, &t, &s.ple_conv, st.pleStateLen());
@@ -5418,8 +5589,9 @@ pub const ForwardCuda = struct {
     /// Allocate Qwen4's state for `n` > 1 slots of `slot_ctx` positions and
     /// make slot 0 the active one. Each slot's K and V take the run's cache
     /// format (`kv_format`), laid out as one slot's: Q8 by default, F32 with
-    /// ZINC_KV_CACHE=f32. Requests draft while they are the only one that
-    /// decodes (mtpCycle) or the only two (slotDraftCycle).
+    /// ZINC_KV_CACHE=f32. A request that decodes alone drafts as on a server
+    /// with one slot (mtpCycle), and up to slot_draft_requests of them do in one
+    /// pass (slotDraftCycle).
     fn allocQ4Slots(self: *ForwardCuda, n: u32, slot_ctx: u32) !void {
         std.debug.assert(self.q4_slots == null);
         if (n > q4_max_slots) {
@@ -6255,7 +6427,7 @@ pub const ForwardCuda = struct {
         // Leave the changing assistant/template suffix outside the checkpoint.
         // Fixed chunk boundaries preserve the uncached operation order exactly.
         const checkpoint = ((tokens.len -| 64) / chunk) * chunk;
-        if (self.dflash) |*df| df.startText(tokens);
+        if (self.dflash) |*df| df.startText(self.activeSlot(), tokens);
         // Prompts of one application begin alike, with its instructions and
         // tools. Where this one parts from one set aside, the next may too.
         const shared: usize = if (self.prompts) |*store| store.commonPrefix(tokens) / chunk * chunk else 0;
@@ -6300,7 +6472,7 @@ pub const ForwardCuda = struct {
             };
             const end = @min(tokens.len, start + chunk);
             try self.readPictures(@intCast(start), @intCast(end));
-            if (self.dflash) |*df| df.openPrompt(@intCast(start), @intCast(end - start), @intCast(tokens.len));
+            if (self.dflash) |*df| df.openPrompt(self.activeSlot(), @intCast(start), @intCast(end - start), @intCast(tokens.len));
             next = try self.prefillBatchedRange(tokens[start..end], @intCast(start), end == tokens.len);
             if (prime_chunks) {
                 _ = try self.mtpPrimeRange(tokens[start..end], @intCast(start));
@@ -7229,6 +7401,7 @@ pub const ForwardCuda = struct {
     fn ensureMtpState(self: *ForwardCuda) !*MtpState {
         if (self.mtp) |*state| return state;
         self.loadBlockDrafter();
+        if (self.dflash == null) if (self.q4) |*st| if (st.nextn_head == null) return error.NoDrafter;
 
         const d = self.d;
         const a = self.allocator;
@@ -7372,33 +7545,42 @@ pub const ForwardCuda = struct {
     /// not prompt processing, and can involve hundreds of MiB of rollback rows.
     pub fn mtpPrepare(self: *ForwardCuda) !bool {
         if (!self.mtpEnabled()) return false;
+        self.loadBlockDrafter();
+        if (!self.mtpEnabled()) return false; // without the drafter
         _ = try self.ensureMtpState();
         if (self.q4_slots) |s| if (s.drafts == null) {
-            s.drafts = try Q4SlotDrafts.init(self.ctx, s.n, self.q4MtpWidth());
+            s.drafts = try Q4SlotDrafts.init(self.ctx, s.n, if (self.dflash == null) self.q4MtpWidth() else 0);
         };
         return true;
     }
 
+    /// Whether the block drafter drafts, or will once it is loaded.
+    fn draftsBlocks(self: *const ForwardCuda) bool {
+        return self.dflash != null or (self.model.drafts_blocks and !self.dflash_tried);
+    }
+
     /// Load the model's block drafter, once. Without one, or where it cannot
-    /// run, the MTP head drafts.
+    /// run, the MTP head drafts if it is there: the loader leaves it out for a
+    /// drafter that should run (loader_cuda.Model.drafts_blocks).
     fn loadBlockDrafter(self: *ForwardCuda) void {
         if (comptime !is_rocm or is_level_zero) return;
         if (self.dflash != null or self.dflash_tried) return;
         self.dflash_tried = true;
         const path = self.model.drafter_path orelse return;
         const embed = self.model.get("token_embd.weight");
-        if (self.n_slots > 1) {
-            log.info("Block drafter not used: it drafts for one request slot, the MTP head for several", .{});
+        if (self.q4_slots) |s| if (!s.can_draft or s.rings == null) {
+            log.info("Block drafter not used: the request slots do not draft together", .{});
             return;
-        }
+        };
         // Its kernels hold the target's width, and it drafts from the head's
         // 2-bit copy and the 8-bit token table on the device.
         if (self.q4 == null or self.d.n_embd != 2048 or self.lmq2 == null or embed == null or embed.?.info.type_ != .q8_0 or self.embedRowsGather() == null) {
             log.warn("Block drafter not used: it needs Qwen4 35B-A3B with its head and token table in VRAM", .{});
             return;
         }
-        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, self.max_ctx) catch |err| {
-            log.warn("Block drafter not loaded ({s}); the MTP head drafts", .{@errorName(err)});
+        const tokens = if (self.q4_slots) |s| s.ctx else self.max_ctx;
+        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, tokens, self.n_slots) catch |err| {
+            log.warn("Block drafter not loaded: {s}", .{@errorName(err)});
             return;
         };
         log.info("Block drafter loaded: up to {d} drafts a cycle, {d} MiB", .{ qwen4_dflash.max_drafts, self.dflash.?.deviceBytes() / (1024 * 1024) });
@@ -7428,7 +7610,7 @@ pub const ForwardCuda = struct {
         if (self.q4_open != null or self.q4_inflight != null) return error.SlotPassRunning;
         const pos: u32 = @intCast(prompt.len + output.len - 1);
         const d = &dr.slot[slot];
-        if (!d.reaches(pos)) {
+        if (!self.slotReaches(slot, pos)) {
             d.ready = false;
             return false;
         }
@@ -7860,6 +8042,7 @@ pub const ForwardCuda = struct {
                 // come before this one's first cycle.
                 const dr = if (s.drafts) |*dr| dr else return false;
                 dr.slot[s.active] = .{ .ready = true, .covered = @intCast(prompt_tokens.len), .rows = 1, .vocab = m.draft_vocab };
+                dr.copies[s.active] = .{};
                 dr.history_slot = null;
             } else if (m.q4) |*q| q.resetHistory(self.allocator, prompt_tokens, self.pictureToken());
         }
@@ -8111,6 +8294,8 @@ pub const ForwardCuda = struct {
     // mixer; a draft's output streams are the next draft's h.
 
     fn q4MtpUnavailableReason(self: *const ForwardCuda) ?[]const u8 {
+        if (self.draftsBlocks()) return null;
+        if (self.model.drafts_blocks) return "The block drafter could not be loaded; ZINC_DFLASH=off drafts with the NextN block instead.";
         if (self.model.placement.omitted_nextn_layer != null)
             return "The optional NextN block is in host memory to fit the decoder on this GPU.";
         if (self.model.config.n_nextn_layers != 1)
@@ -8382,7 +8567,11 @@ pub const ForwardCuda = struct {
             self.copyDispatch(&cmd, &self.ssm_state[li], &q.snap_rec[li], d.ssm_state_len);
             self.copyDispatch(&cmd, &self.ssm_conv_state[li], &q.snap_conv[li], d.conv_state_len);
         };
-        if (self.dflash) |*df| try df.openTaps(&cmd, pos, T);
+        if (self.dflash) |*df| {
+            var tapped: [mtp_max_verify]qwen4_dflash.Row = undefined;
+            for (tapped[0..T], 0..) |*row, i| row.* = .{ .slot = self.activeSlot(), .position = pos + @as(u32, @intCast(i)) };
+            try df.openTaps(&cmd, tapped[0..T]);
+        }
         self.submit(cmd);
 
         const saved_spec = self.use_spec_btok;
@@ -8658,30 +8847,42 @@ pub const ForwardCuda = struct {
         return true;
     }
 
-    /// Draft the tokens after tokens[0], the token at `pos`, with the block
-    /// drafter: as many as should pay off, through the first EOS.
-    /// @returns The number of drafts in `tokens`.
-    fn q4BlockDraft(self: *ForwardCuda, pos: u32, limit: u32, eos_id: u32, tokens: *[mtp_max_verify]u32) !u32 {
+    /// Draft the `length` - 1 tokens after each of `seeds` with the block
+    /// drafter, in the same launches; its `pick` has them then. The head scores
+    /// the first `vocab_rows` tokens, or more where the drafter wants them.
+    fn q4BlockDrafts(self: *ForwardCuda, seeds: []const qwen4_dflash.Seed, length: u32, vocab_rows: u32) !void {
         const d = self.d;
         const df = &self.dflash.?;
-        const m = &self.mtp.?;
         const gather = self.embedRowsGather() orelse return error.MissingTensor;
         const head = self.model.get("output.weight") orelse return error.MissingTensor;
         const target = qwen4_dflash.Target{ .embed_pipe = gather.pipe, .embed = gather.weight, .head = &head.gpu_buffer, .vocab = d.vocab };
-        const n = qwen4_dflash.max_drafts;
-        const rows = @max(m.draft_vocab.draftRows(), @min(d.vocab, qwen4_dflash.draft_vocab));
+        const rows = @max(vocab_rows, @min(d.vocab, qwen4_dflash.draft_vocab));
         var cmd = try command.beginCommand(self.ctx);
-        df.record(&cmd, target, tokens[0], pos);
-        self.lmQ2Dispatch(&cmd, &df.rows, &m.verify_logits, n, rows, true, null);
-        const sp = LmQ4SamplePush{ .V = rows, .K = d.n_embd, .T = n, .k = 0, .cap = 0, .margin = 0, .anchor = 0 };
-        cmd.dispatch(&self.pipes.lmq4_sample_top, .{ ceilDiv(rows, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.lmq2.?.est, &df.work.best, &df.work.best_row }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        try df.record(&cmd, target, seeds, length);
+        var first: u32 = 0;
+        while (first < df.proposals()) : (first += lmq4_max_t) {
+            const n = @min(df.proposals() - first, lmq4_max_t);
+            var part = try df.headPart(first, n, rows);
+            defer part.deinit();
+            self.lmQ2Dispatch(&cmd, &part.rows, &self.mtp.?.verify_logits, n, rows, true, null);
+            const sp = LmQ4SamplePush{ .V = rows, .K = d.n_embd, .T = n, .k = 0, .cap = 0, .margin = 0, .anchor = 0 };
+            cmd.dispatch(&self.pipes.lmq4_sample_top, .{ ceilDiv(rows, 256), 1, 1 }, .{ 256, 1, 1 }, &.{ &self.lmq2.?.est, &part.best, &part.best_row }, &sp, @sizeOf(LmQ4SamplePush), 0);
+        }
         df.finish(&cmd, target, rows);
         cmd.commitAndWait();
         self.drainPending();
         try self.checkExecution();
+    }
 
+    /// Draft the tokens after tokens[0], the token at `pos`, with the block
+    /// drafter: as many as should pay off, through the first EOS.
+    /// @returns The number of drafts in `tokens`.
+    fn q4BlockDraft(self: *ForwardCuda, pos: u32, limit: u32, eos_id: u32, tokens: *[mtp_max_verify]u32) !u32 {
+        const m = &self.mtp.?;
+        const n = qwen4_dflash.max_drafts;
+        try self.q4BlockDrafts(&.{.{ .slot = self.activeSlot(), .position = pos, .token = tokens[0] }}, n + 1, m.draft_vocab.draftRows());
         var chance: [n]f32 = undefined;
-        df.pick(tokens[0], tokens[1..][0..n], &chance);
+        _ = self.dflash.?.pick(0, tokens[0], tokens[1..][0..n], &chance);
         const fixed = envU32("ZINC_MTP_DRAFTS", 0);
         const count = if (fixed > 0) @min(fixed, limit, n) else m.q4.?.block.choose(&chance, @min(limit, n));
         for (tokens[1..][0..count], 1..) |t, i| if (t == eos_id) return @intCast(i);
@@ -8715,7 +8916,7 @@ pub const ForwardCuda = struct {
         var cmd: command.CudaCommand = undefined;
         var head_started = false;
         var block = false;
-        if (n_copied > 0 and q.lookup.trusted()) {
+        if (n_copied > 0 and q.copies.lookup.trusted()) {
             lookup = true;
         } else if (self.dflash != null) {
             n_drafted = try self.q4BlockDraft(pos, limit, eos_id, &tokens);
@@ -8776,7 +8977,10 @@ pub const ForwardCuda = struct {
         var accepted: u32 = 0;
         while (accepted < n_drafted and predictions[accepted] == tokens[accepted + 1]) : (accepted += 1) {}
         const committed = accepted + 1;
-        if (self.dflash) |*df| df.keepTaps(tokens[0..committed]);
+        if (self.dflash) |*df| {
+            df.keepTaps(self.activeSlot(), tokens[0..committed]);
+            df.closeTaps();
+        }
         if (committed < verify_rows and verify_rows > q4_verify_btok_max_rows) {
             try self.q4MtpReplay(tokens[0..committed], pos);
         } else if (committed < verify_rows) {

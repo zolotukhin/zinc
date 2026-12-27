@@ -4029,7 +4029,7 @@ __device__ __forceinline__ void zinc_ssm_put_state(const float (&s)[64], float* 
 // step just replays fewer. With `store` the replayed state, all of it from
 // accepted tokens, goes back to `state`. The convolution's oldest home_taps
 // inputs are still in the ordinary ring, from its row home_first on.
-#define ZINC_SSM_REPLAY_MAX 7u
+#define ZINC_SSM_REPLAY_MAX 8u
 struct SsmRingArgs {
     float* conv;
     float* vec;

@@ -546,8 +546,9 @@ and current experimental CUDA.
 Native HIP/ROCm and experimental CUDA serving report `supports_mtp`,
 `mtp_default_enabled`, `mtp_request_control`, and `mtp_unavailable_reason` on
 `/health` and the active `/v1/models` entry. Support requires a model with a
-compatible NextN/MTP block (Qwen 3.8 27B, Qwen4 35B-A3B), one request slot (Qwen4 drafts with 2 to 8
-slots too since 0.6.0), and successfully prepared GPU state. ROCm defaults
+compatible NextN/MTP block (Qwen 3.8 27B, Qwen4 35B-A3B) or, for Qwen4, its block
+drafter, one request slot (Qwen4 drafts with 2 to 8 slots too since 0.6.0), and
+successfully prepared GPU state. ROCm defaults
 on; CUDA defaults off. An explicit `ZINC_MTP=0` remains an operator kill switch.
 
 ROCm builds from ZINC 0.1.3 onward also expose this control for
