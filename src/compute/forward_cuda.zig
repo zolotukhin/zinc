@@ -1551,6 +1551,8 @@ const Q4Mtp = struct {
     history: std.ArrayList(u32) = .empty,
     history_ok: bool = false,
     copies: CopyRun = .{},
+    /// Tokens copied in a row before the first long verify.
+    first_long: u32 = LookupRun.first_long,
     lookup_cycles: u32 = 0,
     lookup_drafted: u32 = 0,
     lookup_accepted: u32 = 0,
@@ -1572,7 +1574,7 @@ const Q4Mtp = struct {
         for (self.history.items) |*id| if (isPicture(id.*)) {
             id.* = picture;
         };
-        self.copies = .{};
+        self.copies = .{ .lookup = .{ .first = self.first_long, .long_after = self.first_long } };
     }
 
     /// Record `seed` at `pos` and copy drafts for the tokens after it
@@ -1632,10 +1634,10 @@ const CopyRun = struct {
         const n = @min(limit, self.lookup.drafts, cap, @as(u32, @intCast(out.len)));
         _ = prompt_lookup.copyContinuation(text, match, out[0..n]);
         for (out[0..n], 0..) |t, i| {
-            if (isPicture(t)) return @intCast(i);
-            if (t == eos_id) return @intCast(i + 1);
+            if (isPicture(t)) return LookupRun.worth(@intCast(i));
+            if (t == eos_id) return LookupRun.worth(@intCast(i + 1));
         }
-        return n;
+        return LookupRun.worth(n);
     }
 
     /// A cycle ended. If it verified `drafted` copies, of which `accepted` were
@@ -1657,18 +1659,34 @@ const CopyRun = struct {
 /// rejection in a long one also runs the accepted rows again. So lookup stays
 /// at 7 drafts until enough tokens in a row were copied, and then drafts the
 /// most at once.
+///
+/// With the expert cache it waits longer. Over PCIe 4.0 x16, 64 rows take 95 ms
+/// there and 8 take 16, so a long copy saves 30 ms when it is right and costs
+/// 125 when it breaks off early. From 21 tokens on that made a summary of 60,000
+/// tokens 11% slower and one of 290,000 a fifth; from 126 on none was wrong, and
+/// a copied text kept most of what the long ones gain (640 against 490 tok/s).
 const LookupRun = struct {
     /// Drafts of the next lookup cycle.
     drafts: u32 = short,
     /// Lookup tokens accepted since a cycle last rejected one.
     tokens: u32 = 0,
-    /// Tokens in a row before a long verify: doubles each time one fails.
+    /// Tokens in a row before a long verify: `first` to begin with, and twice as
+    /// many each time one fails.
     long_after: u32 = first_long,
+    first: u32 = first_long,
 
     const least = 3;
     const short = 7;
     const long = mtp_max_draft;
     const first_long = 3 * short;
+    const first_long_cached = 18 * short;
+    /// Fewer drafts than this take longer in one verify than in short ones.
+    const least_long = 32;
+
+    /// Of `n` drafts, those to verify at once.
+    fn worth(n: u32) u32 {
+        return if (n > short and n < least_long) short else n;
+    }
 
     /// Whether the last cycle copied enough to do without the MTP head's word.
     fn trusted(self: *const LookupRun) bool {
@@ -1683,7 +1701,7 @@ const LookupRun = struct {
             self.drafts = if (accepted < short) least else short;
             return;
         }
-        if (drafted > short) self.long_after = first_long;
+        if (drafted > short) self.long_after = self.first;
         self.tokens +|= accepted;
         self.drafts = if (self.tokens >= self.long_after) long else short;
     }
@@ -1730,6 +1748,39 @@ test "prompt lookup drafts the most only after a run of copied tokens" {
     for (0..9) |_| run.commit(7, 7);
     try std.testing.expectEqual(@as(u32, 63), run.drafts);
     try std.testing.expect(run.trusted());
+}
+
+test "with the expert cache a long copy waits for a longer run" {
+    const first = LookupRun.first_long_cached;
+    var run: LookupRun = .{ .first = first, .long_after = first };
+    for (0..17) |_| run.commit(7, 7);
+    try std.testing.expectEqual(@as(u32, 7), run.drafts);
+    run.commit(7, 7);
+    try std.testing.expectEqual(@as(u32, 63), run.drafts);
+    // One that fails doubles the wait, one that is right ends that.
+    run.commit(63, 20);
+    try std.testing.expectEqual(2 * first, run.long_after);
+    run.commit(63, 63);
+    try std.testing.expectEqual(first, run.long_after);
+}
+
+test "a copy is verified in short pieces unless it is long" {
+    // 40 tokens that repeat; the last 35 were there before.
+    var text: [75]u32 = undefined;
+    for (&text, 0..) |*t, i| t.* = @intCast(100 + i % 40);
+    var out: [63]u32 = undefined;
+    for ([_][2]u32{
+        // Which copied token is the EOS, and the drafts.
+        .{ 5, 5 }, .{ 7, 7 }, .{ 8, 7 }, .{ 31, 7 }, .{ 32, 32 }, .{ 40, 40 },
+    }) |c| {
+        var copies: CopyRun = .{ .lookup = .{ .drafts = 63 } };
+        try std.testing.expectEqual(c[1], copies.propose(&text, 63, 100 + (34 + c[0]) % 40, &out));
+    }
+    // So does the room that is left for the reply.
+    for ([_][2]u32{ .{ 6, 6 }, .{ 20, 7 }, .{ 40, 40 }, .{ 63, 63 } }) |c| {
+        var copies: CopyRun = .{ .lookup = .{ .drafts = 63 } };
+        try std.testing.expectEqual(c[1], copies.propose(&text, c[0], 0, &out));
+    }
 }
 
 /// Free per-layer device buffers (allocLayerBuffers) and empty the slice.
@@ -6464,6 +6515,7 @@ pub const ForwardCuda = struct {
             if (comptime is_rocm and !is_level_zero) if (span > 1) {
                 const end = @min(tokens.len, start + span * chunk);
                 try self.readPictures(@intCast(start), @intCast(end));
+                if (self.dflash) |*df| df.openPrompt(self.activeSlot(), @intCast(start), @intCast(end - start), @intCast(tokens.len));
                 next = try self.prefillSpan(tokens, start, end - start, chunk, if (cache_on and checkpoint > start and checkpoint <= end and (checkpoint - start) % chunk == 0) checkpoint - start else 0, prime_chunks);
                 if (share and end == shared) {
                     try self.checkpointPrompt(tokens[0..end]);
@@ -7469,6 +7521,7 @@ pub const ForwardCuda = struct {
             const cap = q4_mtp_catchup_rows;
             const none = std.mem.zeroes(CudaBuffer);
             var q: Q4Mtp = .{ .sc = null, .cap = cap, .ehin = none, .pending = none, .target = none, .zero = none, .ple_snap = none, .adapt_log = envFlag("ZINC_MTP_ADAPT_LOG", false) };
+            if (self.model.expert_pool != null) q.first_long = LookupRun.first_long_cached;
             errdefer q.deinit(a);
             q.ple_snap = try buffer.createBuffer(self.ctx, @max(@as(usize, 1), st.pleStateLen()) * f4);
             if (long_verifies) try self.allocStateRow(&q.snap_rec, &q.snap_conv, true);
@@ -9559,7 +9612,7 @@ pub const ForwardCuda = struct {
         // The block drafter keeps some layers' input.
         const norm = if (self.dflash) |*df| df.tap(L) orelse &b.norm else &b.norm;
         const norm_q8_ready = self.blockInputPrefill(&cmd, L, "attn_norm.weight", .attn, T, b, norm, wqkv_uses_q8);
-        if (self.dflash) |*df| try df.promptTap(&cmd, L, norm);
+        if (self.dflash) |*df| try df.promptTap(&cmd, L, norm, T);
         const reuse_q8_qkv_z = prefillQ8ReuseOn() and
             wqkv_uses_q8 and self.prefillUsesQ8(wz, d.d_inner, T);
         const use_spec_qkv_z_pair = self.use_spec_btok and T >= 2 and T <= mtp_qwen3_max_verify and mtpQ8TypeOn(0) and reuse_q8_qkv_z and
