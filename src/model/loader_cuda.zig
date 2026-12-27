@@ -165,7 +165,7 @@ pub const Model = struct {
         }
         var arena: ?cuda_buffer.CudaBuffer = null;
         errdefer if (arena) |*allocation| cuda_buffer.freeBuffer(allocation);
-        if (config.architecture == .inkling2_loop or placement.host_embeddings) {
+        if (weightsInOne(config, placement)) {
             const resident_bytes = try residentWeightBytes(gf.tensors.items, placement, true) - placement.expert_cache_bytes;
             if (placement.host_embeddings and !repacks) {
                 const free_bytes = shim.cuda_free_memory(ctx);
@@ -340,7 +340,7 @@ pub const Model = struct {
     /// Bytes of the weights on the device, as `inspectModel` reports them
     /// before loading (the memory estimate's input).
     pub fn deviceWeightBytes(self: *const Model) !u64 {
-        return residentWeightBytes(self.gguf_file.tensors.items, self.placement, self.config.architecture == .inkling2_loop or self.placement.host_embeddings);
+        return residentWeightBytes(self.gguf_file.tensors.items, self.placement, weightsInOne(self.config, self.placement));
     }
 
     /// Look up a tensor by its exact GGUF name (e.g. `"blk.3.attn_q.weight"`).
@@ -925,6 +925,14 @@ fn expertOnHost(name: []const u8, placement: RocmWeightPlacement) bool {
     return (routedExpertLayer(name, placement.trunk_layers) orelse return false) >= start;
 }
 
+/// Whether all weights on the device share one allocation, where every byte
+/// counts: the driver rounds each allocation up to 2 MiB, and the few hundred
+/// weights that Qwen4 keeps there beside its expert cache then take 445 MiB more
+/// than they have, the room of 260 experts.
+fn weightsInOne(config: ModelConfig, placement: RocmWeightPlacement) bool {
+    return config.architecture == .inkling2_loop or placement.host_embeddings or placement.expert_cache_bytes > 0;
+}
+
 fn residentWeightBytes(tensors: []const gguf.TensorInfo, placement: RocmWeightPlacement, use_arena: bool) !u64 {
     var bytes: u64 = placement.expert_cache_bytes;
     for (tensors) |tensor| {
@@ -989,7 +997,7 @@ pub fn inspectModel(path: []const u8, allocator: std.mem.Allocator, rocm_budget:
         .config = config,
         .placement = placement,
         .drafts_blocks = drafts_blocks,
-        .weights_bytes = try residentWeightBytes(gf.tensors.items, placement, config.architecture == .inkling2_loop or placement.host_embeddings),
+        .weights_bytes = try residentWeightBytes(gf.tensors.items, placement, weightsInOne(config, placement)),
         .inkling = if (config.architecture == .inkling2_loop) try inkling.Layout.read(&gf) else null,
     };
 }
