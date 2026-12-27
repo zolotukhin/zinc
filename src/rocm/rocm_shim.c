@@ -1021,6 +1021,15 @@ void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
                           uint32_t shared_bytes) {
     if (!cmd || cmd->ctx->execution_failed) return;
     CudaCtx* ctx = cmd->ctx;
+    if (!ctx->beside) {
+        // Open the direct queue before this stream makes its own: RDNA4 has four
+        // hardware slots for compute queues, and a process with both has five.
+        // The other way round, every prompt that copies Qwen4's experts beside
+        // its launches took 5% longer (R9700), until the process ended.
+        const int direct = ctx->direct;
+        rocm_direct_launches(ctx, 1);
+        ctx->direct = direct;
+    }
     hip_turn(ctx);
     if ((!ctx->beside && !execution_ok(ctx, hipStreamCreateWithFlags(&ctx->beside, hipStreamNonBlocking), "hipStreamCreateWithFlags(beside)")) ||
         (!ctx->beside_start && !execution_ok(ctx, hipEventCreateWithFlags(&ctx->beside_start, hipEventDisableTiming), "hipEventCreateWithFlags(beside)")) ||
