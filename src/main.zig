@@ -982,6 +982,21 @@ const ManagedGpuSupport = struct {
 };
 
 fn resolveManagedGpuSupport(device_index: u32, allocator: std.mem.Allocator) !ManagedGpuSupport {
+    if (gpu.is_cuda) {
+        // Probe the same native device as inference. ROCm derives an AMD
+        // profile from its gfx target, while CUDA uses the NVIDIA profile.
+        // Nothing is kept, so a new card is noticed, and nothing is taken of
+        // the card, which another ZINC may fill.
+        var device = try cuda_device_mod.CudaDevice.initBest(allocator);
+        defer device.deinit();
+        var arch_buf: [64]u8 = undefined;
+        return .{
+            .profile = try allocator.dupe(u8, nativeGpuProfile(&device, &arch_buf)),
+            .vram_budget_bytes = nativeModelBudget(device.totalMemory()),
+            .from_cache = false,
+        };
+    }
+
     const auto_vulkan = if (comptime gpu.is_vulkan)
         device_index == instance_mod.auto_select_device_index
     else
@@ -1056,32 +1071,6 @@ fn resolveManagedGpuSupport(device_index: u32, allocator: std.mem.Allocator) !Ma
             break :blk if (working_set > 0) working_set else device.totalMemory();
         };
         const device_name = @tagName(device.chip);
-
-        try managed_mod.writeCachedGpuProfile(device_index, profile, device_name, vram_budget_bytes, allocator);
-
-        return .{
-            .profile = try allocator.dupe(u8, profile),
-            .vram_budget_bytes = vram_budget_bytes,
-            .from_cache = false,
-        };
-    }
-
-    if (gpu.is_cuda) {
-        // Probe the same native device as inference. ROCm derives an AMD
-        // profile from its gfx target, while CUDA uses the NVIDIA profile.
-        // Total VRAM identifies the board's tier; free VRAM is the fit budget.
-        var device = try cuda_device_mod.CudaDevice.initBest(allocator);
-        defer device.deinit();
-        device.open();
-
-        var arch_buf: [64]u8 = undefined;
-        const profile = nativeGpuProfile(&device, &arch_buf);
-        const vram_budget_bytes = blk: {
-            const free = device.freeMemory();
-            break :blk if (free > 0) free else device.totalMemory();
-        };
-        var name_buf: [256]u8 = undefined;
-        const device_name = device.name(&name_buf);
 
         try managed_mod.writeCachedGpuProfile(device_index, profile, device_name, vram_budget_bytes, allocator);
 
@@ -2871,6 +2860,20 @@ fn nativeGpuProfile(device: *const cuda_device_mod.CudaDevice, arch_buf: *[64]u8
         "intel-level-zero"
     else
         catalog_mod.profileForCuda();
+}
+
+/// What a card of `total` bytes has for a model when no other program uses it.
+/// The memory free now would rule out a model because another one is loaded.
+/// HIP and hipBLAS hold 272 MiB of an idle R9700.
+fn nativeModelBudget(total: u64) u64 {
+    return total -| 272 * 1024 * 1024;
+}
+
+test "a managed model is judged by the card, not by the memory free now" {
+    try std.testing.expectEqual(@as(u64, 33_923_530_752), nativeModelBudget(34_208_743_424)); // free on an idle R9700
+    // Every board that counts as one of 16 GB holds the reduced-memory path.
+    try std.testing.expect(nativeModelBudget(catalog_mod.rocm_16gb_board_min_bytes) >= catalog_mod.rocm_16gb_required_free_bytes);
+    try std.testing.expectEqual(@as(u64, 0), nativeModelBudget(0));
 }
 
 fn nativeRocmBudget(device: *const cuda_device_mod.CudaDevice) u64 {
