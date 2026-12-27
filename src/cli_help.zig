@@ -36,9 +36,10 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     const context_option = switch (backend) {
         .rocm =>
         \\  -c, --context <size>     Context tokens per slot (default: 2048; 0 = default)
-        \\                           Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,
+        \\                           Managed Qwen4 defaults to 1048576 tokens, Qwen 3.5-3.8,
         \\                           Inkling, Gemma 4 and Muse Glimmer 1.5 to 262144;
-        \\                           all lower it to fit the card
+        \\                           all lower it to fit the card, Qwen4 also to the
+        \\                           system memory available
         \\                           (Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)
         \\
         ,
@@ -191,16 +192,16 @@ test "context and slot defaults match the models each backend runs" {
     const qwen4 = catalog.find("qwen4-35b-a3b-q4k-m").?.*;
     const inkling = catalog.find("inkling-2-mini-q4-0").?.*;
     // The numbers in the help are the catalog's native defaults.
-    try std.testing.expectEqual(@as(?u32, 393216), catalog.nativeDefaultContext(qwen4, .rocm));
+    try std.testing.expectEqual(@as(?u32, 1048576), catalog.nativeDefaultContext(qwen4, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(inkling, .rocm));
     try std.testing.expectEqual(@as(u32, 4096), @import("model/inkling.zig").default_context_length);
 
     const rocm = render(.rocm, false);
     try std.testing.expect(contains(rocm, "Context tokens per slot (default: 2048; 0 = default)\n"));
-    try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 393216 tokens, Qwen 3.5-3.8,\n"));
+    try std.testing.expect(contains(rocm, "Managed Qwen4 defaults to 1048576 tokens, Qwen 3.5-3.8,\n"));
     try std.testing.expect(contains(rocm, "Inkling, Gemma 4 and Muse Glimmer 1.5 to 262144;\n"));
-    try std.testing.expect(contains(rocm, "all lower it to fit the card\n"));
+    try std.testing.expect(contains(rocm, "all lower it to fit the card, Qwen4 also to the\n"));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.rocm16GbContext(catalog.find("muse-glimmer-30b-q4k-m").?.*, "amd-rdna4-16gb", .rocm));
     try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)\n"));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));

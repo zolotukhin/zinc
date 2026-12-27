@@ -18,7 +18,7 @@ Use Qwen3.5 9B as a smaller starting point. Check
 
 On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
 [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead, with its 393,216-token default
-context (262,144 before 0.5.1), and pass `--model qwen4-35b-a3b-q4k-m` to the
+context (1,048,576 in builds after 0.6.0), and pass `--model qwen4-35b-a3b-q4k-m` to the
 setup command below.
 
 ```bash

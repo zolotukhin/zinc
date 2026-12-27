@@ -507,7 +507,7 @@ This matters because the numbers shown by the CLI and server are intended to com
 Context is a backend/model/memory decision, not a universal 4K cap.
 Vulkan/Metal auto-size it when `-c` is omitted or zero. ROCm/CUDA use 2,048 per
 slot in that case, except that ROCm starts managed models at their own default
-(Qwen4 393,216; Qwen 3.5-3.8, Inkling, Gemma 4 and Muse Glimmer 1.5
+(Qwen4 1,048,576; Qwen 3.5-3.8, Inkling, Gemma 4 and Muse Glimmer 1.5
 262,144). Larger windows require an explicit `-c` and sufficient memory for all
 slots. The [Intel validation report](/zinc/docs/intel-opencode-validation/)
 and [ROCm context guide](/zinc/docs/rocm-native-context/) record checked windows.

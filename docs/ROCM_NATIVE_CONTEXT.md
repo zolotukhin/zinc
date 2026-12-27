@@ -508,8 +508,9 @@ Q8 bytes  = tokens × 11 layers × 2 × (2 × 256 / 32) × 36
 |           393,216 | 16.5 GiB | 4.64 GiB |
 |           524,288 |   22 GiB | 6.19 GiB |
 
-The managed id starts at 393,216 tokens (262,144 before 0.5.1).
-[Contexts past 262,144 tokens](#contexts-past-262144-tokens) has its
+The managed id starts at the model's whole 1,048,576 tokens in builds after 0.6.0
+(393,216 in 0.5.1 and 0.6.0), of which the card holds the cache of the first 262,144.
+[Contexts past 262,144 tokens](#contexts-past-262144-tokens) has the
 measurements.
 
 Every kernel that reads the cache has a Q8 form, instantiated from the F32
@@ -695,10 +696,11 @@ At `-c 393216` a 387,090-token prompt took 68.8 s and at `-c 524288` a
 
 ### Past what the card holds
 
-Qwen4 was trained for 1,048,576 tokens, and with a Q8 cache `-c` may ask for
-any context up to that. Past what fits beside the weights, ZINC keeps the K/V of
-the first 262,144 tokens in device memory (fewer when something else holds part
-of the card) and the rest in pinned system memory. More would fit, but the F16
+Qwen4 was trained for 1,048,576 tokens, and that is what the managed id starts with
+in builds after 0.6.0. ZINC keeps the K/V of the first 262,144 tokens in device
+memory and the rest in pinned system memory, and does the same for any `-c` past
+what fits beside the weights (with fewer tokens on the card when something else
+holds part of it). More would fit, but the F16
 copies of the weights that prompts use need the room: with 393,216 tokens on the
 card, a 1,048,576-token server had space for 2,235 MiB of them, with 262,144 for
 all, and read an 863,706-token prompt as fast (104.8 and 105.4 s).
@@ -707,8 +709,11 @@ all, and read an 863,706-token prompt as fast (104.8 and 105.4 s).
   part. System memory goes behind the rest 16,384 tokens (198 MiB) at a time
   when a conversation gets that long, and back to the system when a shorter one
   follows. The whole window takes 9.3 GiB.
-- Loading fails with an explanation when the system part would leave less than
-  4 GiB of the memory available at that moment. When memory runs short later, a
+- The default is lowered to what the system memory available holds with 5 GiB to
+  spare, or to 393,216 tokens on the card where that is more. An explicit `-c` is
+  taken as given: loading fails with an explanation when the system part would leave
+  less than 4 GiB of the memory available at that moment. When memory runs short
+  later, a
   conversation that needs more gets a 503 before any of its prompt runs, and
   shorter ones keep working.
 - Sparse attention reads only the 512 blocks a token selects, and the tokens of
@@ -738,9 +743,11 @@ greedy reply of 128 tokens, the last one of 41:
 |     1,015,125 |      129.8 s |  7,819 tok/s |      265 tok/s |       121 tok/s |
 
 Both servers recalled all three codes planted in the longest prompt. With MTP the
-server held 27.8 GiB after loading and peaked at 31.4 GiB. At the default
-393,216 tokens (28.6 and 31.5 GiB) the first four prompts read at 10,387, 9,887,
-9,722 and 9,339 tok/s, so the longer window hardly slows shorter prompts.
+server held 27.8 GiB after loading and peaked at 31.4 GiB. At `-c 393216`, whose
+cache is all on the card (28.6 and 31.5 GiB), the first four prompts read at
+10,387, 9,887, 9,722 and 9,339 tok/s and decoded at 261, 266, 245 and 252 tok/s:
+the longer window costs shorter prompts nothing to speak of, and a reply behind
+393,000 tokens 4% of its speed.
 
 ### Request slots that share their memory
 

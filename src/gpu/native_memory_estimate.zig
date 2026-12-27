@@ -768,6 +768,33 @@ pub fn splitQwen4Context(config: ModelConfig, context: u32, free_bytes: u64) !?Q
     return if (device == 0) null else try qwen4KvSplit(config, context, device);
 }
 
+/// Most context tokens that Qwen4's default keeps whole on the card.
+pub const qwen4_whole_tokens: u32 = 393216;
+
+/// System memory its default leaves beyond qwen4_split_host_reserve_bytes, so
+/// that other programs taking some between this plan and the cache's own check
+/// do not keep the server from starting.
+const qwen4_default_host_margin_bytes: u64 = 1024 * 1024 * 1024;
+
+/// A one-slot Qwen4 server's context without `-c`: `ceiling`, or as much of it
+/// as there is memory for. Past `qwen4_whole_tokens` the first
+/// `qwen4_split_device_tokens` tokens stay on the device and the others take
+/// system memory while a conversation is that long, of which `host_available`
+/// bytes are available (null: unknown). Where a split context would be no
+/// longer than that, or the device part has no room, the whole context stays
+/// on the device (fitQwen4Context, whose other arguments these are).
+pub fn fitDefaultQwen4Context(config: ModelConfig, ceiling: u32, kv_raw: ?[]const u8, free_bytes: u64, device_bytes: u64, host_available: ?u64) !?u32 {
+    const whole = try fitQwen4Context(config, @min(ceiling, qwen4_whole_tokens), kv_raw, free_bytes, device_bytes);
+    if (ceiling <= qwen4_whole_tokens or try resolveFormat(config, 0, ceiling, kv_raw, true, false, device_bytes) != .q8) return whole;
+    const outside = ((host_available orelse return whole) -| (qwen4_split_host_reserve_bytes + qwen4_default_host_margin_bytes)) / try qwen4KvTokenBytes(config);
+    var context: u32 = @intCast(@min(ceiling, qwen4_split_device_tokens +| outside) / qwen4_split_granule * qwen4_split_granule);
+    while (context > qwen4_whole_tokens) : (context -= qwen4_split_granule) {
+        const split = try splitQwen4Context(config, context, free_bytes) orelse continue;
+        if (split.device_tokens >= qwen4_split_device_tokens) return context;
+    }
+    return whole;
+}
+
 fn mul(values: []const u64) !u64 {
     var product: u64 = 1;
     for (values) |value| product = try std.math.mul(u64, product, value);
@@ -1173,6 +1200,44 @@ test "Qwen4's default context is lowered to the memory free beside its weights" 
     // layers it holds (RX 9070 XT) fit 102,400 tokens, not the 32,768 of F32.
     try std.testing.expectEqual(@as(?u32, 102400), try fitQwen4Context(q4, 393216, null, 4690 * 1024 * 1024, 16 * gib));
     try std.testing.expectError(error.InvalidKvCacheFormat, fitQwen4Context(q4, 393216, "q4", managed, 32 * gib));
+}
+
+test "Qwen4's default context grows past the card by the system memory available" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var q4 = testHybrid(.b9, 1);
+    q4.architecture = .qwen4;
+    q4.n_layers = 40;
+    q4.n_kv_heads = 2;
+    const managed = r9700_bytes - gib / 4 - 21_366_575_616 - 915_168_256;
+    const fine_tune = r9700_bytes - gib / 4 - 23_653_322_240;
+    const Case = struct { free: u64, host: ?u64, context: u32 };
+    for ([_]Case{
+        .{ .free = managed, .host = 15 * gib, .context = 1048576 },
+        .{ .free = fine_tune, .host = 15 * gib, .context = 1048576 },
+        .{ .free = managed, .host = 10 * gib, .context = 671744 },
+        // With too little of it, or none known, the whole K/V on the card.
+        .{ .free = managed, .host = 6 * gib, .context = 393216 },
+        .{ .free = managed, .host = 0, .context = 393216 },
+        .{ .free = managed, .host = null, .context = 393216 },
+        // Another process holds some of the card: the sparse-attention state of
+        // the longest contexts no longer fits beside 262,144 tokens' K/V.
+        .{ .free = managed - 2 * gib, .host = 60 * gib, .context = 1048576 },
+        .{ .free = managed - 4 * gib, .host = 60 * gib, .context = 524288 },
+        .{ .free = managed - 4 * gib, .host = null, .context = 282624 },
+        .{ .free = 5 * gib, .host = 60 * gib, .context = 135168 },
+    }) |case| {
+        const context = (try fitDefaultQwen4Context(q4, 1048576, null, case.free, 32 * gib, case.host)).?;
+        try std.testing.expectEqual(case.context, context);
+        if (context <= qwen4_whole_tokens) continue;
+        // The cache itself then finds room for both parts.
+        const split = (try splitQwen4Context(q4, context, case.free)).?;
+        try std.testing.expectEqual(qwen4_split_device_tokens, split.device_tokens);
+        try std.testing.expect(split.host_bytes + qwen4_split_host_reserve_bytes + qwen4_default_host_margin_bytes <= case.host.?);
+    }
+    // Only a Q8 cache is split, and a ceiling the card holds is kept there.
+    try std.testing.expectEqual(@as(?u32, 176128), try fitDefaultQwen4Context(q4, 1048576, "f32", managed, 32 * gib, 60 * gib));
+    try std.testing.expectEqual(@as(?u32, 393216), try fitDefaultQwen4Context(q4, 393216, null, managed, 32 * gib, 60 * gib));
+    try std.testing.expectEqual(@as(?u32, null), try fitDefaultQwen4Context(q4, 1048576, null, 3 * gib, 32 * gib, 60 * gib));
 }
 
 test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there and the rest in system memory" {

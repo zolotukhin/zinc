@@ -189,9 +189,10 @@ Qwen4 defaults to a 393,216-token context (262,144 before 0.5.1), with the KV
 cache in 8-bit (Q8) blocks past 131,072 tokens. ZINC then holds 28.8 GiB after
 loading and peaks at 31.5 GiB on the 32 GB R9700.
 
-Since 0.6.0, `-c 1048576` gives it the whole window it was trained for. The
-cache of the first 262,144 tokens stays on the card, and longer conversations
-keep the rest in system memory, up to 9.3 GiB of it
+Since 0.6.0, `-c 1048576` gives it the whole window it was trained for, and builds
+from `main` after 0.6.0 do so by default. The cache of the first 262,144 tokens
+stays on the card, and longer conversations keep the rest in system memory, up to
+9.3 GiB of it
 ([details](docs/ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
 
 Time to read a prompt with `-c 1048576`, and tokens per second for a greedy reply

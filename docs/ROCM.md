@@ -80,8 +80,8 @@ the best visible native device.
 
 Use the [shared server recipe](RUNNING_ZINC.md#start-the-api) with an explicit
 context and `--parallel 1` initially. Most ROCm models default to **2,048 tokens
-per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 393,216 tokens
-(262,144 before 0.5.1), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
+per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 1,048,576 tokens
+(393,216 up to 0.6.0), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
 tokens where F32 cannot fit, and Muse Glimmer 1.5 30B to 262,144 in each of four
 slots, or in one on a 16 GB card.
@@ -273,29 +273,28 @@ also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, since
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
   read from host memory. Leave that much RAM for the page cache.
-- **Context.** The managed id defaults to 393,216 tokens (262,144 before
-  0.5.1); the model's own window is 1,048,576. Past 131,072 tokens the KV
-  cache is Q8 (below). On the R9700, 28.7 GiB is held after loading, run-time
-  scratch included, and the F16 weight cache for prompt processing takes what
-  is left, up to a 31.5 GiB peak. A 387,090-token prompt prefills in 68.8 s
-  (5,624 tok/s), and codes planted at 10%, 50% and 90% of it were all
-  recalled. A 25-minute soak on a busy host served 107 mixed requests, some at
-  the same time, with prompts of up to about 380,000 tokens. None failed, and
-  all 36 prompts with planted codes had them recalled. A 390,016-token prompt
-  and a 3,200-token reply filled the window; a longer prompt is refused with
-  HTTP 400.
-- **A larger or smaller window.** A token of context takes 13.4 KB of card
-  memory that the F16 weight cache would otherwise use, so a larger window
-  prefills every prompt a little slower. `-c 524288` fits the R9700 as well: a
-  510,743-token prompt prefilled in 99.1 s with all three codes recalled. Past
-  what the card holds, up to the model's 1,048,576 tokens, the cache of the
-  first 262,144 tokens stays on the card. A longer conversation keeps the rest
-  in pinned system memory, at most 9.3 GiB, until a shorter one follows. The
-  server does not start if the whole window would leave less than 4 GiB
-  available
-  ([Past what the card holds](ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)). At
-  `-c 262144`, a 34K-token prompt prefills 3.5% faster than at the default and
-  a 142K one 1.7%. `-c 131072` or less keeps the F32 cache: at 131,072 a
+- **Context.** The managed id defaults to the model's whole window, 1,048,576
+  tokens, in builds after 0.6.0 (393,216 in 0.6.0). Past 131,072 tokens the KV
+  cache is Q8 (below). The cache of the first 262,144 tokens is on the card. A
+  longer conversation keeps the rest in pinned system memory, which it takes as
+  it grows, 9.3 GiB for the whole window, and gives back when a shorter one
+  follows
+  ([Past what the card holds](ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
+  On the R9700, 27.8 GiB is held after loading, run-time scratch included, and
+  the F16 weight cache for prompt processing takes what is left, up to a
+  31.4 GiB peak. A 392,959-token prompt prefills in 42.4 s, one of 1,015,125
+  tokens in 129.8 s, and codes planted at 10%, 50% and 90% of the longer one were
+  all recalled. A prompt that does not fit the window is refused with HTTP 400.
+- **Less system memory.** The default takes only as much context as leaves 5 GiB
+  of the available system memory free, so a host with less than 14.3 GiB available
+  starts with a shorter one, and the log names the size. Below about 7 GiB it is
+  393,216 tokens, all on the card. When a conversation grows past 262,144 tokens
+  and less than 4 GiB would stay free, the request gets HTTP 503.
+- **Another window.** `-c 393216` keeps the whole cache on the card: a reply behind
+  a 393,000-token prompt then decodes about 4% faster. `-c 524288` fits the R9700
+  that way too. An explicit `-c` is not lowered: the server does not start if the
+  whole window would leave less than 4 GiB of system memory available.
+  `-c 131072` or less keeps the F32 cache: at 131,072 a
   126,931-token prompt recalled a passphrase from its first pages, and a
   125,531-token prompt generated 5,000 more tokens, peaking at 31.6 GiB.
   Hermes Agent needs at least 64,000 tokens. The measurements are in
@@ -536,23 +535,23 @@ Swift, a Qwen4 fine-tune trained to think in fewer tokens. They run on HIP
 only, on a 32 GB card. They are not benchmarked and not recommended defaults.
 Their greedy output was checked against llama.cpp on an R9700.
 
-| Managed id                           | Base                                  | Download |        Peak VRAM |
-| ------------------------------------ | ------------------------------------- | -------: | ---------------: |
-| `qwen4-35b-a3b-abliterated-ud-q4k-m` | Qwen4 35B-A3B, abliterated, UD-Q4_K_M |  35.2 GB | 31.5 GiB at 384K |
-| `inkling-2-mini-uncensored-ad-q4k`   | Inkling 2 Mini, uncensored, AD-Q4_K   |  16.5 GB |   16.3 GiB at 4K |
-| `swift-qwen4-35b-a3b-q4k-m`          | Swift Qwen4 35B-A3B, Q4_K_M           |  35.2 GB | 31.6 GiB at 384K |
+| Managed id                           | Base                                  | Download |      Peak VRAM |
+| ------------------------------------ | ------------------------------------- | -------: | -------------: |
+| `qwen4-35b-a3b-abliterated-ud-q4k-m` | Qwen4 35B-A3B, abliterated, UD-Q4_K_M |  35.2 GB | 31.5 GiB at 1M |
+| `inkling-2-mini-uncensored-ad-q4k`   | Inkling 2 Mini, uncensored, AD-Q4_K   |  16.5 GB | 16.3 GiB at 4K |
+| `swift-qwen4-35b-a3b-q4k-m`          | Swift Qwen4 35B-A3B, Q4_K_M           |  35.2 GB | 31.5 GiB at 1M |
 
 The abliterated Qwen4 and Swift download as two split parts and merge like
 the main Qwen4. Their MTP blocks are inside the model files, so there is no
-`mtp.gguf`. Both default to 393,216 tokens with the Q8 KV cache, like the main
-Qwen4 (262,144 before 0.5.1), and at that default each recalled the three
-codes planted in a 387,090-token prompt (R9700, 2026-12-24). In 0.5.1 they read
-prompts more slowly than the main model: that one took them 110 s against 71 s,
-since most of their routed experts are IQ4_XS, Q5_K or Q6_K instead of Q4_K.
-0.6.0 has prompt kernels for those formats, and the abliterated
-Qwen4 reads it in 75 s, with the same output (`ZINC_MOE_MIXED_DIRECT=0` keeps
-the earlier kernels). Its larger weights still leave less memory for the F16
-weight cache.
+`mtp.gguf`. Both default to 1,048,576 tokens like the main Qwen4 (393,216 in 0.5.1
+and 0.6.0), and at that default each recalled the three codes planted in a
+1,015,125-token prompt (R9700, 2026-12-26), which they read in 147 to 149 s. In
+0.5.1 they read prompts more slowly than the main model: 387,090 tokens took
+them 110 s against 71 s, since most of their routed experts are IQ4_XS, Q5_K or
+Q6_K instead of Q4_K. 0.6.0 has prompt kernels for those formats, and the
+abliterated Qwen4 read them in 75 s, with the same output
+(`ZINC_MOE_MIXED_DIRECT=0` keeps the earlier kernels). Its larger weights still
+leave less memory for the F16 weight cache.
 
 Uncensored Inkling stores its routed down experts as Q5_0, which the Vulkan
 Inkling engine does not read. Its Q4_K and Q5_0 matrices take a generic HIP
