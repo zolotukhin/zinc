@@ -2043,6 +2043,29 @@ class ReleaseTest(unittest.TestCase):
         self.assertIn("https://github.com/zolotukhin/zinc/blob/" + COMMIT + "/docs/INTEL_PERFORMANCE.md", notes)
         self.assertNotIn("native Windows have no 0.1.0 archive", notes)
 
+    def notes_with_vulkan_qualified_on(self, profile):
+        data = read_json(release_lib.POLICY_PATH)
+        data["release"] = {"targets": ["linux-x86_64-vulkan", "linux-x86_64-rocm"], "gpu_profiles": [profile, "rocm-rdna4"]}
+        path = self.root / "scoped-targets.json"
+        write_json(path, data)
+        with patch.object(release_lib, "POLICY_PATH", path):
+            directory, reports = self.candidate()
+            self.aggregate(directory, reports)
+            with contextlib.redirect_stdout(io.StringIO()):
+                release.finalize(SimpleNamespace(directory=directory))
+        return (directory / "release-notes.md").read_text()
+
+    def test_notes_say_that_no_intel_hardware_checked_the_vulkan_archive(self):
+        notes = self.notes_with_vulkan_qualified_on("vulkan-rdna4")
+        self.assertIn("No Intel hardware checked this version's Vulkan archive", notes)
+        self.assertNotIn("checked for correct results", notes)
+        self.assertIn("/docs/INTEL_PERFORMANCE.md", notes)
+
+    def test_notes_say_that_intel_hardware_checked_the_vulkan_archive(self):
+        notes = self.notes_with_vulkan_qualified_on("vulkan-intel-xe2")
+        self.assertIn("On Intel GPUs the Vulkan backend has been checked for correct results", notes)
+        self.assertNotIn("No Intel hardware checked", notes)
+
     def test_rocm_only_launch_certifies_and_notes_leave_out_vulkan(self):
         data = read_json(release_lib.POLICY_PATH)
         data["release"] = {"targets": ["linux-x86_64-rocm"], "gpu_profiles": ["rocm-rdna4"]}

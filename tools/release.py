@@ -456,6 +456,8 @@ def finalize(args):
     # the Intel qualification host was offline); its install and
     # Intel notes then point Vulkan users to an earlier release instead.
     vulkan = any(target(a["target"])["backend"] == "vulkan" for a in data["artifacts"])
+    # 0.5.0 to 0.7.0 qualified the Vulkan archive on RADV alone.
+    intel = any(report["profile"].startswith("vulkan-intel-") for report in validation["profiles"])
     rocm_version = policy()["toolchain"]["rocm"]["version"]
     notes = [f"# ZINC v{data['version']}", "", label + " binaries built from [" + data["commit"] + "](https://github.com/zolotukhin/zinc/commit/" + data["commit"] + ").", "",
              "Download the backend for your hardware. Models and GPU drivers are installed separately. CUDA remains experimental and source-only.", ""]
@@ -485,7 +487,9 @@ def finalize(args):
                   model_lifecycle_notes(validation), "",
                   "Release checks use greedy decoding, one slot and each backend's default KV/MTP settings. The pinned native reference uses F32 K/V. Reference choice measurements are listed per model in `validation.json`: at least 97.5% exact, with at most one qualified top-two near tie per case within 0.05 log probability. Every suffix after that choice and the complete detokenized text must match. Performance and optional MTP/context/concurrency configurations require their own measurements.", "",
                   ] + (["## Known performance limits", "",
-                  "On Intel GPUs the Vulkan backend has been checked for correct results more than tuned for speed. Speed measurements there come from earlier builds and are separate from this candidate's correctness certification. See the [Intel performance report](https://github.com/zolotukhin/zinc/blob/" + data["commit"] + "/docs/INTEL_PERFORMANCE.md) for the tested archive, settings and remaining gaps.", ""] if vulkan else []) + [
+                  ("On Intel GPUs the Vulkan backend has been checked for correct results more than tuned for speed. Speed measurements there" if intel else
+                   "No Intel hardware checked this version's Vulkan archive, which was qualified on another vendor's GPU. Speed measurements on Intel GPUs")
+                  + " come from earlier builds and are separate from this candidate's correctness certification. See the [Intel performance report](https://github.com/zolotukhin/zinc/blob/" + data["commit"] + "/docs/INTEL_PERFORMANCE.md) for the tested archive, settings and remaining gaps.", ""] if vulkan else []) + [
                   "Source-only experimental backends and development features are outside this binary support promise. See `release-policy.json` for model revisions, hashes, the pinned reference commit and mandatory profiles.", ""])
     (directory / "release-notes.md").write_text("\n".join(notes))
     print("Validated installer, policy and release notes frozen for attestation")
