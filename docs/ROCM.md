@@ -421,9 +421,10 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   A long prompt does not hold up the other requests until it is read. While
   others decode, it is read for 0.3 to 0.5 s at a time and then waits 0.1 s for
   their replies, and it makes way for a new request that a free slot can take:
-  of several prompts, the one goes first that would have been read first if each
-  had the card to itself. It goes on from the checkpoint it left, with the
-  chunks it would have had, so its reply stays the same too.
+  of several prompts, the one with the least left to read goes first, unless
+  another has taken twice the time it takes alone. It goes on from the
+  checkpoint it left, with the chunks it would have had, so its reply stays the
+  same too.
   While a 191,928-token prompt was read on the R9700, another request's reply
   paused for 0.44 s at most instead of 19.35, and two short questions had
   their first tokens after 0.05 and 0.15 s instead of 15.4 and 10.3. The long
@@ -451,7 +452,7 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   may take (by default enough for two whole contexts and at least 8192, but
   at most a quarter of what is available; `0` turns it off). See
   [Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns),
-  which also has Qwen 3.5-3.8 and Inkling.
+  which also has Qwen 3.5-3.8, Inkling and Glimmer.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to
   `high`; false or unset sets it to `off`. On ROCm the reply carries the
   model's reasoning in `reasoning_content`, as it does for the other Qwen

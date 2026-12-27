@@ -216,6 +216,7 @@ comptime {
     _ = @import("compute/glimmer_rows.zig");
     _ = @import("compute/draft_tree.zig");
     _ = @import("compute/held_text.zig");
+    _ = @import("compute/glimmer_texts.zig");
     _ = @import("compute/launch_chain.zig");
     _ = @import("compute/candidate_sampler.zig");
     _ = @import("server/http.zig");

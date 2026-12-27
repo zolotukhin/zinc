@@ -2088,6 +2088,23 @@ __device__ __forceinline__ void clear(u8* out, unsigned long long bytes) {
     }
 }
 
+// ---- texts set aside -------------------------------------------------------------------------------------------------------
+
+struct MovePush { unsigned heads, slots, slot, length, first, stride, at, save; };
+
+// Blocks `first` on of each K/V head of a slot's caches, [layer][slot][head][`length` blocks], to blocks `at` on of
+// `far`, [layer][head][`stride` blocks], or back. A ring goes on at its start. grid = {layers x heads, blocks}, 256 threads.
+__device__ __forceinline__ void move(u8* cache, u8* far, MovePush pc) {
+    const unsigned head = blockIdx.x, block = blockIdx.y;
+    const size_t own = (size_t)(head / pc.heads * pc.slots + pc.slot) * pc.heads + head % pc.heads;
+    uint4* a = (uint4*)(cache + (own * pc.length + (pc.first + block) % pc.length) * 8192u) + threadIdx.x * 2u;
+    uint4* b = (uint4*)(far + ((size_t)head * pc.stride + pc.at + block) * 8192u) + threadIdx.x * 2u;
+    for (unsigned i = 0; i < 2u; ++i) {
+        if (pc.save) b[i] = a[i];
+        else a[i] = b[i];
+    }
+}
+
 } // namespace glimmer
 #define GLIMMER_KERNEL(NAME, THREADS, WAVES) extern "C" __global__ __launch_bounds__(THREADS) __attribute__((amdgpu_waves_per_eu(WAVES))) void NAME
 // The last arguments and the body of a kernel whose launches are part of a chain.
@@ -2174,6 +2191,7 @@ GLIMMER_KERNEL(glimmer_check, 256, 10)(const unsigned char* a, unsigned* bad, gl
 GLIMMER_KERNEL(glimmer_repack, 128, 10)(const unsigned char* a, const unsigned char* b, unsigned char* out, glimmer::RepackPush pc) { glimmer::repack(a, b, out, pc); }
 GLIMMER_KERNEL(glimmer_quantize, 256, 10)(const unsigned short* a, unsigned char* out, unsigned groups) { glimmer::quantize(a, out, groups); }
 GLIMMER_KERNEL(glimmer_clear, 256, 10)(unsigned char* out, unsigned long long bytes) { glimmer::clear(out, bytes); }
+GLIMMER_KERNEL(glimmer_move, 256, 10)(unsigned char* cache, unsigned char* far, glimmer::MovePush pc) { glimmer::move(cache, far, pc); }
 #undef GLIMMER_KERNEL
 // The shim's own queue copies with it (rocm_direct.h); kernels.cu has the same.
 struct CopyPush { unsigned N, src_offset, dst_offset; };

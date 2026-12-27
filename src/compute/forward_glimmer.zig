@@ -26,7 +26,10 @@ const memory = @import("glimmer_memory.zig");
 const vision = @import("glimmer_vision.zig");
 const pictures = @import("prompt_pictures.zig");
 const sampling = @import("candidate_sampler.zig");
-const HeldText = @import("held_text.zig").HeldText;
+const slot_texts = @import("glimmer_texts.zig");
+const prompt_memory = @import("prompt_memory.zig");
+const prompt_store = @import("prompt_store.zig");
+const PromptCheck = @import("forward_cuda.zig").PromptCheck;
 const LogitAdjust = @import("kl_eval.zig").LogitAdjust;
 
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
@@ -104,6 +107,7 @@ const Kernel = enum {
     glimmer_check,
     glimmer_repack,
     glimmer_clear,
+    glimmer_move,
 };
 
 pub const EmbedPush = extern struct { eps: f32, raw: u32 = 0 };
@@ -119,6 +123,7 @@ const FeedPush = extern struct { tiles: u32, rows: u32, early: u32, ticket: u32,
 pub const HeadPush = extern struct { tiles: u32, rows: u32, vocab: u32, blocks: u32, keep: u32 = 0 };
 const TopPush = extern struct { blocks: u32, vocab: u32, want: u32, room: u32 };
 const CommitPush = extern struct { record_rows: u32, slots: u32, window_blocks: u32, context_blocks: u32 };
+const MovePush = extern struct { heads: u32, slots: u32, slot: u32, length: u32, first: u32, stride: u32, at: u32, save: u32 };
 pub const CheckPush = extern struct { superblocks: u32, rounded: u32 = 0 };
 pub const RepackPush = extern struct { groups: u32, first_panel: u32, split: u32, paired: u32 = 0 };
 
@@ -273,6 +278,60 @@ const Results = extern struct {
     }
 };
 
+/// What moves rows of texts between the slots' caches and system memory
+/// (glimmer_texts.zig): a kernel, since HIP's own copies do not take the pages.
+const SlotCaches = struct {
+    engine: *ForwardGlimmer,
+
+    /// System memory that kernels read and write over the bus.
+    pub const Memory = Buffer;
+
+    pub fn alloc(self: SlotCaches, bytes: usize) ?Buffer {
+        return prompt_memory.alloc(self.engine.ctx, bytes);
+    }
+
+    pub fn free(_: SlotCaches, far: *Buffer) void {
+        buffer.freeBuffer(far);
+    }
+
+    pub fn makeRoom(self: SlotCaches, slot: u32, rows: u32) !void {
+        try self.engine.makeRoom(slot, rows, true);
+    }
+
+    pub fn moveRows(self: SlotCaches, slot: u32, far: *const Buffer, first: u32, count: u32, direction: slot_texts.Direction) !void {
+        const e = self.engine;
+        const piece = prompt_store.segment_rows / plan.block;
+        var cmd = try e.beginCommand();
+        e.move(&cmd, &e.global, far, n_layers / 4, count, .{ .heads = kv_heads, .slots = e.slots, .slot = slot, .length = e.context_blocks, .first = first, .stride = piece, .at = first % piece, .save = @intFromBool(direction == .save) });
+        try finishCommand(&cmd);
+    }
+
+    const sliding_heads = sliding_layers * kv_heads;
+    const draft_heads = drafting.Drafter.ring_layers * drafting.Drafter.ring_heads;
+
+    pub fn ringBlockBytes(self: SlotCaches) usize {
+        const heads_of_all: usize = if (self.engine.drafter != null) sliding_heads + draft_heads else sliding_heads;
+        return heads_of_all * block_bytes;
+    }
+
+    /// The sliding layers' rings, then the drafter's.
+    pub fn moveRings(self: SlotCaches, slot: u32, far: *const Buffer, first: u32, count: u32, direction: slot_texts.Direction) !void {
+        const e = self.engine;
+        const own = @as(usize, sliding_heads) * count * block_bytes;
+        var rest = none;
+        defer buffer.freeBuffer(&rest);
+        if (e.drafter != null) rest = try buffer.aliasBuffer(far, own, far.size - own);
+        var push = MovePush{ .heads = kv_heads, .slots = e.slots, .slot = slot, .length = plan.ring / plan.block, .first = first, .stride = count, .at = 0, .save = @intFromBool(direction == .save) };
+        var cmd = try e.beginCommand();
+        e.move(&cmd, &e.sliding, far, sliding_layers, count, push);
+        if (e.drafter) |*d| {
+            push.heads = drafting.Drafter.ring_heads;
+            e.move(&cmd, &d.cache, &rest, drafting.Drafter.ring_layers, count, push);
+        }
+        try finishCommand(&cmd);
+    }
+};
+
 pub const ForwardGlimmer = struct {
     allocator: std.mem.Allocator,
     ctx: ?*shim.CudaCtx,
@@ -338,13 +397,15 @@ pub const ForwardGlimmer = struct {
     pending_ids: [plan.max_tree]u32 = undefined,
     n_pending: u32 = 0,
 
-    /// What each slot's caches hold, and a copy of its rings in host memory
-    /// (held_text.zig). Null `reuse`: every prompt starts at 0.
-    held: []HeldText,
-    copies: []?[]u8,
-    reuse: bool,
-    /// Tokens the last prompt found in its slot.
+    /// What each slot's caches hold, and the texts set aside.
+    texts: slot_texts.Texts(SlotCaches),
+    /// Tokens of the last prompt that did not run again.
     last_prefill_cached: usize = 0,
+    /// Asked between the passes of a prompt, where a client may be gone
+    /// (error.PromptStopped) or others may wait for the card
+    /// (error.PromptPaused: the same call reads on after `prefill_paused_at`).
+    prefill_check: ?PromptCheck = null,
+    prefill_paused_at: usize = 0,
 
     /// The picture encoder's file, the encoder once a picture has come, and what
     /// it made of the last ones.
@@ -360,10 +421,11 @@ pub const ForwardGlimmer = struct {
     /// The companion file, and what proposes drafts once it is loaded.
     drafter_path: ?[]const u8,
     drafter: ?drafting.Drafter = null,
-    /// Rows of the pass in flight that go to the drafter with it, and the first
-    /// position it wants to know of.
+    /// Rows of the pass in flight that go to the drafter with it: those from
+    /// `draft_from` on, and the last ones before `draft_end`.
     fresh: Buffer = none,
     draft_from: u32 = 0,
+    draft_end: u32 = 0,
     /// Whether the drafter's taps hold the last tree's rows.
     tapped: bool = false,
     trees: [drafting.max_texts]tree.Tree = @splat(.{ .steps = .{}, .depth = 0 }),
@@ -416,12 +478,6 @@ pub const ForwardGlimmer = struct {
         errdefer allocator.destroy(self);
         const span_plan = try allocator.alloc(plan.Span, 2 * plan.max_tasks);
         errdefer allocator.free(span_plan);
-        const held = try allocator.alloc(HeldText, slots);
-        errdefer allocator.free(held);
-        @memset(held, .{});
-        const copies = try allocator.alloc(?[]u8, slots);
-        errdefer allocator.free(copies);
-        @memset(copies, null);
         self.* = .{
             .allocator = allocator,
             .ctx = model.ctx,
@@ -437,9 +493,7 @@ pub const ForwardGlimmer = struct {
             .drafter_path = model.drafter_path,
             .vision_path = model.vision_path,
             .adjust = .of(c),
-            .held = held,
-            .copies = copies,
-            .reuse = !std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE") orelse "", "0"),
+            .texts = .{ .allocator = allocator, .reuse = !std.mem.eql(u8, host_io.getenv("ZINC_PROMPT_CACHE") orelse "", "0") },
             .looks_up = !std.mem.eql(u8, host_io.getenv("ZINC_MTP_LOOKUP") orelse "", "0"),
             .matrices = .{ .ctx = model.ctx, .home = undefined, .bytes = 0 },
             .least_away = leastAway(),
@@ -488,14 +542,12 @@ pub const ForwardGlimmer = struct {
         _ = shim.rocm_direct_launches(self.ctx, 0);
         const allocator = self.allocator;
         self.releaseBuffers();
-        for (self.held) |*held| held.deinit(allocator);
-        allocator.free(self.held);
-        allocator.free(self.copies);
         allocator.free(self.span_plan);
         allocator.destroy(self);
     }
 
     fn releaseBuffers(self: *ForwardGlimmer) void {
+        self.texts.deinit(.{ .engine = self });
         self.matrices.deinit();
         if (self.drafter) |*d| d.deinit();
         if (self.encoder) |*e| e.deinit();
@@ -511,7 +563,6 @@ pub const ForwardGlimmer = struct {
             &self.ids,      &self.row_plan, &self.spans[0], &self.spans[1], &self.kept,    &self.fresh,   &self.launcher.counts, &self.embed, &self.pictured,
         }) |b| buffer.freeBuffer(b);
         for (&self.pipes) |*pipe| pipeline.freePipeline(pipe);
-        for (self.copies) |copy| if (copy) |bytes| buffer.freeHost(bytes);
         self.allocator.free(self.row);
         self.allocator.free(self.listed);
     }
@@ -662,7 +713,7 @@ pub const ForwardGlimmer = struct {
         self.pages = .{ .ctx = self.ctx, .cache = &self.global, .slots = self.slots, .piece_bytes = @as(usize, self.context_blocks) * block_bytes };
         // What every slot's whole context takes: no text shall fail for want of host memory once it runs.
         const all = self.slots * self.pages.?.bytesOf(memory.Pages.stepsFor(self.max_ctx));
-        try self.matrices.copyOut(self.awayWith(all) orelse return error.ContextDoesNotFit);
+        try self.matrices.copyOut(self.awayWith(@intCast(all)) orelse return error.ContextDoesNotFit);
     }
 
     /// Whether `slots` slots of `tokens` each fit `free` bytes and leave some
@@ -737,10 +788,16 @@ pub const ForwardGlimmer = struct {
 
     /// How many matrices must be away for the pages that have memory and `more`
     /// bytes of others, or null if that is too much.
-    fn awayWith(self: *const ForwardGlimmer, more: u64) ?u32 {
+    fn awayWith(self: *const ForwardGlimmer, more: i64) ?u32 {
         const pages = if (self.pages) |*p| p else return self.least_away;
-        const short = @as(i64, @intCast(pages.mapped() + more)) - self.cache_room;
+        const short = @as(i64, @intCast(pages.mapped())) + more - self.cache_room;
         return @max(self.least_away, self.matrices.awayFor(@intCast(@max(0, short))) orelse return null);
+    }
+
+    /// The same if a slot had `steps` steps of memory.
+    fn awayWithSteps(self: *const ForwardGlimmer, slot: u32, steps: u32) ?u32 {
+        const pages = &self.pages.?;
+        return self.awayWith(@as(i64, @intCast(pages.bytesOf(steps))) - @as(i64, @intCast(pages.bytesOf(pages.steps[slot]))));
     }
 
     /// Give the first `rows` positions of a slot's text memory in the global
@@ -748,8 +805,9 @@ pub const ForwardGlimmer = struct {
     /// the last one had is free again.
     fn makeRoom(self: *ForwardGlimmer, slot: u32, rows: u32, anew: bool) !void {
         const pages = if (self.pages) |*p| p else return;
-        const steps = memory.Pages.stepsFor(rows);
+        var steps = memory.Pages.stepsFor(rows);
         const had = pages.steps[slot];
+        if (steps < had and anew) steps = self.stepsToKeep(slot, steps);
         if (steps == had or (steps < had and !anew)) return;
         var timer = try host_io.Timer.start();
         defer log.debug("Slot {d}: memory for {d} tokens in {d:.1} ms, {d} of {d} matrices away", .{
@@ -760,7 +818,7 @@ pub const ForwardGlimmer = struct {
             return self.matrices.set(self.awayWith(0) orelse self.matrices.away);
         }
         while (true) {
-            const away = self.awayWith(pages.bytesOf(steps) - pages.bytesOf(had)) orelse {
+            const away = self.awayWithSteps(slot, steps) orelse {
                 log.err("No device memory for {d} tokens in slot {d}: other programs have taken it", .{ rows, slot });
                 return error.OutOfMemory;
             };
@@ -776,6 +834,19 @@ pub const ForwardGlimmer = struct {
             }
         }.clearPages);
         try finishCommand(&cmd);
+    }
+
+    /// How much memory a slot keeps when its next text needs `steps` steps: also
+    /// what holds rows of texts set aside, if every matrix still fits beside it.
+    /// Otherwise those rows go to system memory.
+    fn stepsToKeep(self: *ForwardGlimmer, slot: u32, steps: u32) u32 {
+        const aside = memory.Pages.stepsFor(self.texts.rowsAside(slot));
+        if (aside <= steps) return steps;
+        // Another slot's text may need the memory soon.
+        if (self.slots == 1 and self.awayWithSteps(slot, aside) == self.least_away) return aside;
+        const step_rows: u32 = memory.Pages.step;
+        self.texts.saveRows(.{ .engine = self }, slot, steps * step_rows, self.pages.?.steps[slot] * step_rows);
+        return steps;
     }
 
     fn allocateCaches(self: *ForwardGlimmer) !void {
@@ -890,7 +961,7 @@ pub const ForwardGlimmer = struct {
         const trees = plan.planRows(tokens, rows[0..n]);
         // After a pass that failed, no slot's caches are known.
         errdefer {
-            for (self.held) |*held| held.forget();
+            self.texts.forget(.{ .engine = self });
             self.launcher.restart(ctx);
             self.matrices.restart();
         }
@@ -906,7 +977,7 @@ pub const ForwardGlimmer = struct {
             buffer.upload(ctx, &self.spans[@backingInt(kind)], std.mem.sliceAsBytes(spans));
         }
         buffer.upload(ctx, &self.row_plan, std.mem.sliceAsBytes(rows[0..n]));
-        for (tokens) |t| if (t.place == .text) self.beforeWrite(t.slot, t.pos);
+        for (tokens) |t| if (t.place == .text) self.texts.beforeWrite(.{ .engine = self }, t.slot, t.pos);
         const settling = self.uploadPending();
         // Rows that the drafter wants to know of: it gets those of texts with
         // this pass, and those of trees that `keep` chooses with the next.
@@ -914,14 +985,15 @@ pub const ForwardGlimmer = struct {
         var n_fresh: u32 = 0;
         var tapped = false;
         for (tokens, 0..) |t, i| {
-            const wants = self.drafter != null and self.drafting[t.slot] and t.pos >= self.draft_from;
+            const wants = self.drafter != null and self.drafting[t.slot] and
+                (t.pos >= self.draft_from or (t.pos < self.draft_end and t.pos + drafting.prompt_rows >= self.draft_end));
             tapped = tapped or wants;
             if (t.place != .text) continue;
             if (wants) {
                 fresh[n_fresh] = .{ .row = @intCast(i), .pos = t.pos, .slot = t.slot };
                 n_fresh += 1;
             }
-            self.held[t.slot].add(self.allocator, t.pos, t.id, wants);
+            self.texts.held(t.slot).add(self.allocator, t.pos, t.id, wants);
         }
         if (n_fresh > 0) buffer.upload(ctx, &self.fresh, std.mem.sliceAsBytes(fresh[0..n_fresh]));
         var want: u32 = 0;
@@ -1084,45 +1156,15 @@ pub const ForwardGlimmer = struct {
     fn uploadPending(self: *ForwardGlimmer) u32 {
         const n = self.n_pending;
         if (n > 0) buffer.upload(self.ctx, &self.kept, std.mem.sliceAsBytes(self.pending[0..n]));
-        for (self.pending[0..n]) |kept| self.beforeWrite(kept.slot, kept.pos);
-        for (self.pending[0..n], self.pending_ids[0..n]) |kept, id| self.held[kept.slot].add(self.allocator, kept.pos, id, self.tapped);
+        for (self.pending[0..n]) |kept| self.texts.beforeWrite(.{ .engine = self }, kept.slot, kept.pos);
+        for (self.pending[0..n], self.pending_ids[0..n]) |kept, id| self.texts.held(kept.slot).add(self.allocator, kept.pos, id, self.tapped);
         return n;
     }
 
-    /// The next command writes position `pos` of a slot's caches. While they
-    /// still are what `held` says, copy the rings if that would lose the end of
-    /// the prompt.
-    fn beforeWrite(self: *ForwardGlimmer, slot: u32, pos: u32) void {
-        const held = &self.held[slot];
-        if (!held.mustCopy(pos)) return;
-        self.copyRings(slot, .save) catch |err| {
-            log.warn("No host memory to keep the end of a prompt, so the next one runs in full ({s})", .{@errorName(err)});
-            held.prompt_end = null;
-        };
-    }
-
-    /// Copy a slot's rings, the drafter's too, to host memory or back. No
-    /// command may be under way.
-    fn copyRings(self: *ForwardGlimmer, slot: u32, direction: enum { save, restore }) !void {
-        const drafter_bytes: usize = if (self.drafter != null) drafting.Drafter.ring_layers * drafting.Drafter.ring_bytes else 0;
-        if (self.copies[slot] == null) self.copies[slot] = try buffer.allocHost(u8, sliding_layers * ring_bytes + drafter_bytes);
-        var host = self.copies[slot].?;
-        for (0..sliding_layers + drafting.Drafter.ring_layers) |i| {
-            const own = i < sliding_layers;
-            if (!own and self.drafter == null) break;
-            const size: usize = if (own) ring_bytes else drafting.Drafter.ring_bytes;
-            var ring = if (own)
-                try buffer.aliasBuffer(&self.sliding, (i * self.slots + slot) * size, size)
-            else
-                try self.drafter.?.ringOf(i - sliding_layers, slot);
-            defer buffer.freeBuffer(&ring);
-            switch (direction) {
-                .save => buffer.download(self.ctx, &ring, host[0..size]),
-                .restore => buffer.upload(self.ctx, &ring, host[0..size]),
-            }
-            host = host[size..];
-        }
-        if (direction == .save) self.held[slot].copied();
+    /// Copy `count` blocks of a slot's K/V heads in `layers` layers of a cache to
+    /// system memory, or back.
+    fn move(self: *ForwardGlimmer, cmd: *command.CudaCommand, cache: *const Buffer, far: *const Buffer, layers: u32, count: u32, push: MovePush) void {
+        self.launchAlone(cmd, .glimmer_move, .{ layers * push.heads, count, 1 }, 256, &.{ cache, far }, push);
     }
 
     /// Give the caches, and the drafter, the `n` rows that `keep` chose from the last pass.
@@ -1190,42 +1232,73 @@ pub const ForwardGlimmer = struct {
         return self.prefillBatchedSlot(ids, 0);
     }
 
+    /// Read a prompt, from where its slot's text or one set aside has the same
+    /// tokens. What it finds and where it pauses change nothing about its reply.
     pub fn prefillBatchedSlot(self: *ForwardGlimmer, ids: []const u32, slot: u32) !u32 {
         if (ids.len == 0 or ids.len > self.max_ctx) return error.InvalidGlimmerPass;
         try self.resetSlot(slot);
-        const held = &self.held[slot];
-        const start: @import("held_text.zig").Start = if (self.reuse) held.startOf(ids) else .{ .at = 0, .restore = false };
-        if (start.restore) try self.copyRings(slot, .restore);
-        held.begin(start);
+        const caches = SlotCaches{ .engine = self };
+        const start = try self.texts.begin(caches, slot, ids);
         try self.makeRoom(slot, @intCast(ids.len), true);
         self.repeats[slot] = .{};
-        self.last_prefill_cached = start.at;
-        if (start.at > 0) log.info("Reused {d}/{d} prompt tokens{s}", .{ start.at, ids.len, if (start.restore) " (from the copy)" else "" });
+        self.last_prefill_cached = start;
+        if (start > 0) log.info("Reused {d}/{d} prompt tokens", .{ start, ids.len });
         var tokens: [max_rows]Token = undefined;
         var out: [1]Next = undefined;
-        // A draft sees the end of a long prompt only.
+        // A draft sees the end of a long prompt only, also of a beginning that others will go on from.
         self.draft_from = @intCast(ids.len - @min(ids.len, drafting.prompt_rows));
-        defer self.draft_from = 0;
-        var at: usize = start.at;
+        self.draft_end = self.texts.slots[slot].parting;
+        defer {
+            self.draft_from = 0;
+            self.draft_end = 0;
+        }
+        var at: usize = start;
         while (at < ids.len) {
+            if (at > start) if (self.prefill_check) |watch| switch (watch.ask(watch.context)) {
+                .go_on => {},
+                .give_up => {
+                    // What was read serves the client's next try.
+                    self.texts.prompted(slot, @intCast(at));
+                    log.info("Stopped reading a prompt after {d} of {d} tokens", .{ at, ids.len });
+                    return error.PromptStopped;
+                },
+                // A prompt that lost what it had read while it paused is read to its end.
+                .pause => if (self.texts.reuse and start >= watch.paused_at) {
+                    self.texts.prompted(slot, @intCast(at));
+                    self.prefill_paused_at = at;
+                    return error.PromptPaused;
+                },
+            };
             const count = @min(ids.len - at, max_rows);
             for (tokens[0..count], ids[at..][0..count], at..) |*t, id, pos| t.* = .{ .id = id, .pos = @intCast(pos), .slot = slot };
             try self.encodePictures(slot, @intCast(at), @intCast(at + count));
             at += count;
             try self.step(tokens[0..count], if (at == ids.len) &out else out[0..0]);
+            self.texts.read(caches, slot, ids, @intCast(at));
         }
-        held.prompted(@intCast(ids.len));
+        self.texts.prompted(slot, @intCast(ids.len));
         return self.nextToken(0, slot);
     }
 
-    /// How many of `prompt`'s tokens a slot would not have to run again.
+    /// A server calls this once: texts that lose their slot to another go to
+    /// system memory, from where their next turn goes on.
+    pub fn keepPrompts(self: *ForwardGlimmer) void {
+        if (!self.texts.reuse) return;
+        const piece = n_layers / 4 * kv_heads * (prompt_store.segment_rows / plan.block) * block_bytes;
+        const budget = prompt_memory.budget(piece, self.max_ctx);
+        if (budget == 0) return;
+        self.texts.keepTexts(budget, piece);
+        log.info("Prompt cache: texts that lose their slot to another request keep up to {d} MiB of system memory", .{budget >> 20});
+    }
+
+    /// How many of `prompt`'s tokens need not run again in a slot.
     pub fn slotPrefixReuse(self: *const ForwardGlimmer, slot: u32, prompt: []const u32) usize {
-        return if (self.reuse) self.held[slot].startOf(prompt).at else 0;
+        return self.texts.reusable(slot, prompt);
     }
 
     /// Tokens the slot's own text would have to read again after `prompt` ran here.
     pub fn slotPrefixLoss(self: *const ForwardGlimmer, slot: u32, prompt: []const u32) usize {
-        return if (self.reuse) self.held[slot].lossTo(prompt) else 0;
+        return self.texts.lossTo(slot, prompt);
     }
 
     /// The slot's request is over. Its text stays for a next prompt to go on from.
@@ -1307,7 +1380,7 @@ pub const ForwardGlimmer = struct {
         // Matrices make room for the encoder where there is none.
         const bytes = vision.Encoder.deviceBytes(&layout);
         const usual = self.matrices.away;
-        const away = if (self.pages != null) self.awayWith(bytes) else self.matrices.awayFor(@intCast(@max(0, @as(i64, @intCast(bytes)) - self.freeMemory())));
+        const away = if (self.pages != null) self.awayWith(@intCast(bytes)) else self.matrices.awayFor(@intCast(@max(0, @as(i64, @intCast(bytes)) - self.freeMemory())));
         try self.matrices.set(@max(usual, away orelse return error.OutOfMemory));
         defer self.matrices.set(usual) catch |err| log.err("Matrices stay away after a picture: {s}", .{@errorName(err)});
         self.matrices.stop();
@@ -1456,7 +1529,7 @@ pub const ForwardGlimmer = struct {
             if (tokens[root].place != .text) {
                 self.keep(tokens[0..n], path[0 .. 1 + c.n_accepted]);
             } else if (nodes.len > 0) {
-                self.held[t.slot].cut(t.pos + 1 + c.n_accepted);
+                self.texts.held(t.slot).cut(t.pos + 1 + c.n_accepted);
                 self.repeats[t.slot].learn(c.n_drafted, c.n_accepted);
                 self.perf.lookup_cycles += 1;
                 self.perf.lookup_drafted += c.n_drafted;
@@ -1488,7 +1561,7 @@ pub const ForwardGlimmer = struct {
             const most = @min(t.budget, tree.max_nodes, self.max_ctx - 1 - t.pos);
             if (n == self.trees.len or most == 0 or !self.drafting[t.slot]) continue;
             // The text with what the caches do not have yet: the rows of the last tree and the last token.
-            const text = &self.held[t.slot].tokens;
+            const text = &self.texts.held(t.slot).tokens;
             const known = text.items.len;
             defer text.shrinkRetainingCapacity(known);
             for (self.pending[0..self.n_pending], self.pending_ids[0..self.n_pending]) |kept, id| {
@@ -1531,13 +1604,13 @@ pub const ForwardGlimmer = struct {
         }
         if (n == 0) return copies;
         errdefer {
-            for (self.held) |*held| held.forget();
+            self.texts.forget(.{ .engine = self });
             self.launcher.restart(self.ctx);
         }
         _ = shim.rocm_direct_launches(self.ctx, 1);
         const settling = self.uploadPending();
         for (asked[0..n]) |*text| {
-            const seen = self.held[text.slot].rings.drafted;
+            const seen = self.texts.held(text.slot).rings.drafted;
             text.first = if (seen[1] == text.pos) seen[0] else text.pos;
         }
         d.place(asked[0..n]);

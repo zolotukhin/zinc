@@ -6,7 +6,7 @@
 //! `window`. A prompt that begins like the text can go on from any position
 //! whose window is still in the ring. A long reply would overwrite the window
 //! at the end of its prompt, which is where a next prompt mostly parts from
-//! the text (it drops the reasoning), so the ring is copied before that.
+//! the text (it drops the reasoning), so that is copied before.
 const std = @import("std");
 
 /// Positions of a ring, and how many of them before its own a row reads.
@@ -15,18 +15,32 @@ pub const window = 2047;
 /// How far before the end of the last prompt a next one can still go on.
 const slack = 256;
 
-/// The rings of a slot as they are, or as they were when copied: positions
-/// `reach` - `ring` up to `reach` were written, those below `good` with the
-/// slot's text. The drafter has seen `drafted[0]` up to `drafted[1]`.
+/// The first position that a prompt needs which goes on from `end`, or a little before it.
+pub fn before(end: u32) u32 {
+    return end -| (window + slack);
+}
+
+/// The rings of a slot as they are, or a copy of a part of them: they have
+/// positions `reach` - `ring` up to `reach`, those below `good` as the slot's
+/// text wrote them. The drafter has seen `drafted[0]` up to `drafted[1]`.
 pub const Rings = struct {
     reach: u32 = 0,
     good: u32 = 0,
     drafted: [2]u32 = .{ 0, 0 },
 
     /// The last position up to `shared` where a row finds its window, or 0.
-    fn resumeAt(self: Rings, shared: u32) u32 {
+    pub fn resumeAt(self: Rings, shared: u32) u32 {
         const at = @min(shared, self.good);
         return if ((at -| window) + ring >= self.reach) at else 0;
+    }
+
+    /// The same for a copy of positions `from` up to `end` alone.
+    pub fn part(self: Rings, from: u32, end: u32) Rings {
+        var copy = self;
+        copy.reach = @max(self.reach, from + ring);
+        copy.cut(end);
+        copy.drafted[0] = @min(@max(copy.drafted[0], from), copy.drafted[1]);
+        return copy;
     }
 
     fn cut(self: *Rings, at: u32) void {
@@ -36,22 +50,24 @@ pub const Rings = struct {
     }
 };
 
-fn common(a: []const u32, b: []const u32) u32 {
+/// How many tokens two texts begin with alike.
+pub fn common(a: []const u32, b: []const u32) u32 {
     const most = @min(a.len, b.len);
     return @intCast(std.mem.findDiff(u32, a[0..most], b[0..most]) orelse most);
 }
 
 pub const Start = struct {
     /// Tokens that need not run again.
-    at: u32,
-    /// Whether the copied rings must come back first.
-    restore: bool,
+    at: u32 = 0,
+    /// Whether the copied part of the rings must come back first.
+    restore: bool = false,
 };
 
 pub const HeldText = struct {
     /// The text whose keys and values the global layers hold.
     tokens: std.ArrayList(u32) = .empty,
     rings: Rings = .{},
+    /// What a copy at the end of a prompt has of them.
     copy: ?Rings = null,
     /// The length of the last prompt, which the text begins with.
     asked: u32 = 0,
@@ -109,14 +125,16 @@ pub const HeldText = struct {
         self.prompt_end = null;
     }
 
-    /// Whether the rings must be copied before positions up to `last` are written.
+    /// Whether the rings from `before(prompt_end)` up to `prompt_end` must be
+    /// copied before positions up to `last` are written.
     pub fn mustCopy(self: *const HeldText, last: u32) bool {
         const end = self.prompt_end orelse return false;
-        return last >= (end -| (window + slack)) + ring;
+        return last >= before(end) + ring;
     }
 
-    pub fn copied(self: *HeldText) void {
-        self.copy = self.rings;
+    /// There is a copy at the end of the prompt now, which has `copy` of the rings.
+    pub fn copied(self: *HeldText, copy: Rings) void {
+        self.copy = copy;
         self.prompt_end = null;
     }
 
@@ -148,8 +166,10 @@ const Model = struct {
 
     fn write(self: *Model, pos: u32, token: u32) !void {
         if (self.held.mustCopy(pos)) {
-            self.copy = self.rings;
-            self.held.copied();
+            const end = self.held.prompt_end.?;
+            self.copy = @splat(.{ 0, 99 });
+            for (before(end)..end) |key| self.copy[key % ring] = self.rings[key % ring];
+            self.held.copied(self.held.rings.part(before(end), end));
         }
         self.global[pos] = token;
         self.rings[pos % ring] = .{ pos, token };
@@ -157,6 +177,7 @@ const Model = struct {
     }
 
     /// Runs `prompt` from where it can go on, and checks each row's window.
+    /// Only the copied part of the rings comes back.
     fn run(self: *Model, prompt: []const u32) !u32 {
         const start = self.held.startOf(prompt);
         if (start.restore) self.rings = self.copy;
