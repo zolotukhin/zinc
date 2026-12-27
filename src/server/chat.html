@@ -3235,6 +3235,14 @@
         return Number.isSafeInteger(tokens) && tokens > 0 ? tokens : null;
       }
 
+      // The tokens of a reply and their rate, as the server measured them. The
+      // page's own clock also holds the wait for the prompt.
+      function reportedSpeed(timings) {
+        const tokens = timings?.predicted_n;
+        const rate = timings?.predicted_per_second;
+        return Number.isSafeInteger(tokens) && tokens > 0 && rate > 0 ? { tokens, rate } : null;
+      }
+
       function updateContextUsage() {
         const indicator = document.getElementById('context-usage');
         if (!indicator) return;
@@ -4217,11 +4225,15 @@
         let raw = '',
           tokens = 0,
           t0 = performance.now(),
+          firstAt = 0,
+          served = null,
           thinking = false,
           stopped = false,
           draftEntry = null,
           finishReason = 'stop',
           finishDetail = '';
+        // Pieces a second since the first one: the wait for the prompt is not speed.
+        const pace = () => ((tokens - 1) * 1000) / Math.max(performance.now() - firstAt, 1);
         // Servers that split reasoning send it as `reasoning_content` deltas.
         let reasoningDelta = { open: false };
         let selectedModelId = 'zinc';
@@ -4308,6 +4320,7 @@
               try {
                 const event = JSON.parse(p);
                 contextTokens = reportedContextTokens(event.usage) ?? contextTokens;
+                served = reportedSpeed(event.timings) ?? served;
                 const reportedMtp = normalizeMtpResult(event.mtp);
                 if (reportedMtp) mtpResult = reportedMtp;
                 if (event.error) {
@@ -4328,6 +4341,7 @@
                 }
                 let c = inlineReasoningDelta(choice?.delta, reasoningDelta);
                 if (c && !displayStopped) {
+                  if (!tokens) firstAt = performance.now();
                   tokens++;
                   let sawInlineStop = hasInlineStopArtifact(c);
                   const chunkStopIndex = findInlineStopArtifactStart(c);
@@ -4423,9 +4437,8 @@
                     let view = updateLiveAssistant(bbl, raw, thinking, cur);
                     draftEntry.content = view.answer || stripTrailingArtifacts(raw);
                     scheduleChatStateSave(600);
-                    let elapsed = (performance.now() - t0) / 1000;
-                    if (elapsed > 0.3) {
-                      let tps = (tokens / elapsed).toFixed(1);
+                    if (performance.now() - firstAt > 300) {
+                      let tps = pace().toFixed(1);
                       SS.textContent = tps + ' tok/s · generating';
                       liveMeta.textContent = tokens + ' tokens · ' + tps + ' tok/s · generating';
                     }
@@ -4619,16 +4632,18 @@
             );
           }
           let el = (performance.now() - t0) / 1000,
-            tps = tokens / el;
+            rate = served ? served.rate : pace(),
+            tps = rate > 0 ? ' \u00b7 ' + rate.toFixed(1) + ' tok/s' : '';
+          if (served) tokens = served.tokens;
           let statusSuffix = '';
           if (notice)
             statusSuffix = notice.kind === 'error' ? ' \u00b7 interrupted' : ' \u00b7 incomplete';
-          SS.textContent = tokens + ' tokens \u00b7 ' + tps.toFixed(1) + ' tok/s' + statusSuffix;
+          SS.textContent = tokens + ' tokens' + tps + statusSuffix;
           liveMeta.textContent =
             tokens +
-            ' tokens \u00b7 ' +
-            tps.toFixed(1) +
-            ' tok/s \u00b7 ' +
+            ' tokens' +
+            tps +
+            ' \u00b7 ' +
             el.toFixed(1) +
             's' +
             (notice ? ' \u00b7 ' + notice.title.toLowerCase() : '');

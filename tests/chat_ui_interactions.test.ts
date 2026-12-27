@@ -846,6 +846,27 @@ test('context shows server-reported use, survives reload, and resets with the co
   expect(restoredIndicator.hidden).toBe(true);
 });
 
+test("a reply's token count and speed are the server's own, else the pace of the stream", async () => {
+  const pieces = ['One', ' two', ' three.'].map((content) => ({
+    choices: [{ delta: { content } }],
+  }));
+  const finish = { choices: [{ delta: {}, finish_reason: 'stop' }] };
+  const reply = async (last: object) => {
+    const stream = [...pieces, last].map((event) => 'data: ' + JSON.stringify(event) + '\n\n');
+    const ui = harness(async () => new Response(stream.join('') + 'data: [DONE]\n\n'));
+    ui.getElement('i').value = 'Count to three.';
+    await ui.api.send();
+    return ui.getElement('stats').textContent;
+  };
+
+  const timings = { predicted_n: 31, predicted_ms: 150.9, predicted_per_second: 205.44 };
+  expect(await reply({ ...finish, timings })).toBe('31 tokens \u00b7 205.4 tok/s');
+  expect(await reply({ ...finish, timings: { predicted_n: 1, predicted_per_second: 0 } })).toMatch(
+    /^3 tokens \u00b7 [\d.]+ tok\/s$/,
+  );
+  expect(await reply(finish)).toMatch(/^3 tokens \u00b7 [\d.]+ tok\/s$/);
+});
+
 test('restoring chat history without a usage report shows the context limit', () => {
   const storage = new Map([
     [
