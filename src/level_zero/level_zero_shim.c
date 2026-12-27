@@ -74,6 +74,7 @@ struct CudaCtx {
     uint64_t total_memory;
     atomic_uint_fast64_t allocated;
     atomic_int execution_failed;
+    atomic_int device_lost; // the driver reset the queue: nothing on the list will ever finish
     void* staging;
     CudaPipe* gemm_f16;
     CudaPipe* gemm_f32;
@@ -153,6 +154,12 @@ int cuda_execution_failed(CudaCtx* ctx) {
 static int execution_ok(CudaCtx* ctx, ze_result_t result, const char* where) {
     if (ze_ok(result, where)) return 1;
     if (ctx) ctx->execution_failed = 1;
+    if (ctx && result == ZE_RESULT_ERROR_DEVICE_LOST && !atomic_exchange(&ctx->device_lost, 1)) {
+        fprintf(stderr, "[level_zero_shim] The GPU driver reset this process's queue (device lost). Nothing it queued will "
+                        "finish: restart ZINC. The kernel log names the reason (sudo dmesg | grep -i xe). It has been seen "
+                        "while the system was short of memory: with less free memory than the model's size, close other "
+                        "programs before loading.\n");
+    }
     return 0;
 }
 
@@ -291,8 +298,11 @@ static void profile_report(CudaCtx* ctx) {
     free(sorted);
 }
 
-// Wait for everything appended to the context's in-order list.
+// Wait for everything appended to the context's in-order list. After a lost
+// device there is nothing to wait for, and each attempt takes the driver about
+// half a second: a model's buffers would hold the VRAM for a minute.
 static int synchronize(CudaCtx* ctx, const char* where) {
+    if (ctx->device_lost) return 0;
     const int ok = execution_ok(ctx, zeCommandListHostSynchronize(ctx->list, UINT64_MAX), where);
     profile_harvest(ctx);
     return ok;
@@ -342,6 +352,10 @@ CudaCtx* cuda_init(int device_index) {
             for (uint32_t i = 0; i < n_mem; ++i)
                 if (mem[i].totalSize > ctx->total_memory) ctx->total_memory = mem[i].totalSize;
     }
+    // For tests: refuse memory as a smaller card would, without filling this one.
+    const char* cap_mb = getenv("ZINC_L0_MEMORY_MB");
+    const uint64_t cap = cap_mb ? strtoull(cap_mb, NULL, 10) : 0;
+    if (cap && cap < ctx->total_memory >> 20) ctx->total_memory = cap << 20;
 
     uint32_t n_groups = 0;
     ze_command_queue_group_properties_t groups[16];
@@ -430,20 +444,24 @@ static void sysman_probe(CudaCtx* ctx) {
     }
 }
 
+// What is left of the driver's allowance for allocations (98% of the B70's
+// memory) after what every program holds; without Sysman, after what this
+// context allocated. Sysman's own `free` counts from the physical size, so it
+// can exceed the allowance.
 uint64_t cuda_free_memory(CudaCtx* ctx) {
     if (!ctx) return 0;
     if (ctx->sysman_state == 0) sysman_probe(ctx);
+    uint64_t used = atomic_load(&ctx->allocated);
     if (ctx->sysman_state == 1) {
-        uint64_t free_bytes = 0;
-        int ok = 1;
-        for (uint32_t i = 0; i < ctx->n_mem_modules && ok; ++i) {
+        uint64_t held = 0;
+        uint32_t i = 0;
+        for (; i < ctx->n_mem_modules; ++i) {
             zes_mem_state_t state = {ZES_STRUCTURE_TYPE_MEM_STATE};
-            if (zesMemoryGetState(ctx->mem_modules[i], &state) == ZE_RESULT_SUCCESS) free_bytes += state.free;
-            else ok = 0;
+            if (zesMemoryGetState(ctx->mem_modules[i], &state) != ZE_RESULT_SUCCESS) break;
+            if (state.size > state.free) held += state.size - state.free;
         }
-        if (ok) return free_bytes;
+        if (i == ctx->n_mem_modules) used = held;
     }
-    const uint64_t used = atomic_load(&ctx->allocated);
     return used < ctx->total_memory ? ctx->total_memory - used : 0;
 }
 
@@ -496,6 +514,16 @@ void cuda_device_name(CudaCtx* ctx, char* out, size_t cap) {
 
 // ---- buffers ----------------------------------------------------------------------
 
+// Level Zero does not refuse memory the card lacks: the kernel driver evicts
+// other buffers to make room, the desktop's or this process's, and suspends our
+// queue to move ours. A run that filled a 32 GB card lost its queue
+// (2026-12-26). So this refuses, as HIP and CUDA do, and its callers free their
+// caches or take smaller chunks.
+//
+// A freed buffer may count for 10 s more: the driver keeps up to 8% of the card
+// for reuse, but nothing while the process holds over 80% of it
+// (Device::initUsmReuseLimits in compute-runtime), so that alone never leaves
+// less than 12% free.
 CudaBuf* cuda_create_buffer(CudaCtx* ctx, size_t size) {
     if (!ctx) return NULL;
     CudaBuf* buf = (CudaBuf*)calloc(1, sizeof *buf);
@@ -504,7 +532,18 @@ CudaBuf* cuda_create_buffer(CudaCtx* ctx, size_t size) {
         return NULL;
     }
     ze_device_mem_alloc_desc_t desc = {ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC};
-    if (!ze_ok(zeMemAllocDevice(g_context, &desc, size ? size : 1, 256, ctx->device, &buf->dptr), "zeMemAllocDevice")) {
+    const size_t bytes = size ? size : 1;
+    int ok = size <= cuda_free_memory(ctx);
+    if (!ok) set_err("cuda_create_buffer", "not enough free device memory");
+    ok = ok && ze_ok(zeMemAllocDevice(g_context, &desc, bytes, 256, ctx->device, &buf->dptr), "zeMemAllocDevice");
+    // Once a process holds half the card, zeMemAllocDevice takes no memory: the
+    // first launch that uses the buffer does. Take it here, so that a shortage
+    // shows here and cuda_free_memory counts the buffer.
+    if (ok && !ze_ok(zeContextMakeMemoryResident(g_context, ctx->device, buf->dptr, bytes), "zeContextMakeMemoryResident")) {
+        zeMemFree(g_context, buf->dptr);
+        ok = 0;
+    }
+    if (!ok) {
         fprintf(stderr, "[level_zero_shim] allocation failed: requested=%zu bytes, free=%llu bytes, total=%llu bytes\n",
                 size, (unsigned long long)cuda_free_memory(ctx), (unsigned long long)ctx->total_memory);
         free(buf);
@@ -773,7 +812,7 @@ static int load_module(CudaCtx* ctx, const char* source) {
     }
     // Native first: it loads in tens of milliseconds. ocloc built it for one
     // device, so another device rejects it and gets the SPIR-V, which the
-    // driver compiles once (about 30 s) and then serves from its cache.
+    // driver compiles once (about 50 s) and then serves from its cache.
     snprintf(path, sizeof path, "%s/kernels.bin", dir);
     size_t size = 0;
     unsigned char* image = read_file(path, &size);
@@ -1147,4 +1186,113 @@ int rocm_graph_replay(CudaCtx* ctx, CudaGraph* graph) {
 
 void cuda_graph_free(CudaGraph* graph) {
     free(graph);
+}
+
+// ---- ROCm-only entries ----------------------------------------------------------------------
+// The Zig side prunes most callers of these for Level Zero, but not all: a path
+// that only a refused model takes still has to link. Each one gives the answer
+// cuda_shim.h documents for a runtime without the feature, so that a new caller
+// takes its fallback instead of breaking this build.
+
+uint32_t rocm_runtime_version(void) { return 0; }
+
+CudaBuf* cuda_upload_host_weights(CudaCtx* ctx, const void* host_ptr, size_t size) {
+    (void)ctx;
+    (void)host_ptr;
+    (void)size;
+    set_err("cuda_upload_host_weights", "weights in system memory are not implemented on Level Zero");
+    return NULL;
+}
+
+CudaBuf* rocm_reserve_buffer(CudaCtx* ctx, size_t size) {
+    (void)ctx;
+    (void)size;
+    set_err("rocm_reserve_buffer", "address reservations are not implemented on Level Zero");
+    return NULL;
+}
+
+int rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void** cpu_ptr) {
+    (void)ctx;
+    (void)buf;
+    (void)at;
+    (void)size;
+    (void)cpu_ptr;
+    return 0;
+}
+
+void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end) {
+    (void)ctx;
+    (void)buf;
+    (void)at;
+    (void)end;
+}
+
+void rocm_open(CudaCtx* ctx) { (void)ctx; }
+
+void rocm_open_small(CudaCtx* ctx, int blas) {
+    (void)ctx;
+    (void)blas;
+}
+
+// cuda_free_memory already counts every program's memory where Sysman answers.
+uint64_t rocm_memory_in_use(CudaCtx* ctx) {
+    (void)ctx;
+    return 0;
+}
+
+CudaPipe* rocm_create_pipeline(CudaCtx* ctx, uint32_t module, const char* source, const char* fn_name) {
+    if (module == 0) return cuda_create_pipeline(ctx, source, fn_name, NULL, 0);
+    set_err(fn_name ? fn_name : "rocm_create_pipeline", "only the kernels of kernels.cu are built for Level Zero");
+    return NULL;
+}
+
+void rocm_offer_kernels(const char* arch, const void* kernels, size_t size) {
+    (void)arch;
+    (void)kernels;
+    (void)size;
+}
+
+// In order: a launch that may overlap its neighbours may also not.
+void rocm_dispatch_beside(CudaCmd* cmd, CudaPipe* pipe,
+                          const uint32_t grid[3], const uint32_t block[3],
+                          CudaBuf** bufs, uint32_t n_bufs,
+                          const void* push_data, size_t push_size,
+                          uint32_t shared_bytes) {
+    cuda_dispatch(cmd, pipe, grid, block, bufs, n_bufs, push_data, push_size, shared_bytes);
+}
+
+void rocm_join_beside(CudaCmd* cmd) { (void)cmd; }
+
+int rocm_direct_launches(CudaCtx* ctx, int on) {
+    (void)ctx;
+    (void)on;
+    return 0;
+}
+
+uint64_t rocm_fill(CudaCtx* ctx, CudaBuf* buf, const void* src, size_t size, uint64_t after) {
+    (void)ctx;
+    (void)buf;
+    (void)src;
+    (void)size;
+    (void)after;
+    return 0;
+}
+
+void rocm_read_fill(CudaCtx* ctx, uint64_t number) {
+    (void)ctx;
+    (void)number;
+}
+
+void rocm_end_fills(CudaCtx* ctx) { (void)ctx; }
+
+int rocm_hgemm_tuned(CudaCtx* ctx, int enable, int* library_version) {
+    (void)ctx;
+    (void)enable;
+    if (library_version) *library_version = 0;
+    return 0;
+}
+
+uint64_t rocm_hgemm_tuned_calls(CudaCtx* ctx) {
+    (void)ctx;
+    return 0;
 }

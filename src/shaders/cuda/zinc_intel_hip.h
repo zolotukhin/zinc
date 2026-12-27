@@ -93,6 +93,7 @@ struct __align__(4) char4 { signed char x, y, z, w; };
 __device__ __forceinline__ float2 make_float2(float a, float b) { return float2{a, b}; }
 __device__ __forceinline__ float4 make_float4(float a, float b, float c, float d) { return float4{a, b, c, d}; }
 __device__ __forceinline__ int4 make_int4(int a, int b, int c, int d) { return int4{a, b, c, d}; }
+__device__ __forceinline__ uint2 make_uint2(unsigned a, unsigned b) { return uint2{a, b}; }
 __device__ __forceinline__ uint4 make_uint4(unsigned a, unsigned b, unsigned c, unsigned d) { return uint4{a, b, c, d}; }
 
 __device__ __forceinline__ float __half2float(__half h) { return (float)h; }
@@ -233,6 +234,8 @@ __device__ __forceinline__ int __zinc_permlanex16(int v, unsigned s0, unsigned s
 }
 #define __builtin_amdgcn_permlanex16(old, src, s0, s1, fi, bc) __zinc_permlanex16((src), (s0), (s1))
 #define __builtin_amdgcn_readfirstlane(x) sub_group_broadcast((unsigned)(x), 0u)
+// v_readlane: every lane gets the value of one lane, named by the same index in all of them.
+#define __builtin_amdgcn_readlane(x, lane) ((int)sub_group_shuffle((unsigned)(x), (unsigned)(lane)))
 // v_perm_b32: byte i of the result is byte sel.i of {a:b} (selectors 0-7, 12 = 0x00, >= 13 = 0xFF).
 __device__ __forceinline__ unsigned __zinc_perm(unsigned a, unsigned b, unsigned sel) {
     const unsigned long long ab = ((unsigned long long)a << 32) | b;

@@ -5134,9 +5134,10 @@ extern "C" __global__ __launch_bounds__(256) void ssm_gated_norm_batched_wave(co
         v[w] = o[base + 32u * w + lane];
         // The block kernel rounds each square before the tree. Here the
         // product would contract into the tree's first add (a v_fmac), so
-        // an empty asm statement keeps it a rounded F32 value.
+        // an empty asm statement keeps it a rounded F32 value. SPIR-V has no
+        // such statement; the forward takes the block kernel on Intel.
         float sq = v[w] * v[w];
-#ifdef ZINC_ROCM
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
         asm volatile("" : "+v"(sq));
 #endif
         s[w] = zinc_warp_reduce_sum_full(sq);

@@ -116,6 +116,52 @@ pub const InferenceEngine = union(enum) {
     }
 };
 
+/// The engine as `teacher_force.run` drives a native forward pass, so that one
+/// scoring file can compare the Vulkan build with a native one.
+pub const Scorer = struct {
+    engine: *InferenceEngine,
+    state: DecodeState,
+    d: struct { vocab: u32 },
+
+    pub fn init(engine: *InferenceEngine, allocator: std.mem.Allocator) Scorer {
+        engine.enableLogitsReadback();
+        return .{ .engine = engine, .state = .init(allocator), .d = .{ .vocab = @intCast(engine.lastLogits().len) } };
+    }
+
+    pub fn deinit(self: *Scorer) void {
+        self.state.deinit();
+    }
+
+    pub fn resetState(self: *Scorer) !void {
+        const allocator = self.state.allocator;
+        self.state.deinit();
+        self.state = .init(allocator);
+        self.state.requested_context_tokens = self.engine.contextCapacity();
+    }
+
+    pub fn prefillBatched(self: *Scorer, tokens: []const u32) !u32 {
+        try self.engine.prefillBatched(&self.state, tokens);
+        return self.greedy();
+    }
+
+    pub fn decodeStep(self: *Scorer, token: u32, pos: u32, collect_output: bool) !u32 {
+        if (pos != self.state.position) return error.PositionMismatch;
+        try self.engine.decodeStep(&self.state, token, collect_output);
+        return self.greedy();
+    }
+
+    pub fn readLogits(self: *const Scorer, out: []f32) void {
+        @memcpy(out, self.engine.lastLogits()[0..out.len]);
+    }
+
+    fn greedy(self: *const Scorer) u32 {
+        return switch (self.engine.*) {
+            .standard => |*engine| engine.sampleGreedy(),
+            .inkling => |*engine| engine.greedy(),
+        };
+    }
+};
+
 pub fn generate(engine: *InferenceEngine, prompt_tokens: []const u32, max_tokens: u32, eos: u32, extra_stop_ids: []const u32, allocator: std.mem.Allocator) ![]u32 {
     switch (engine.*) {
         .standard => |*decoder| return standard.generate(decoder, prompt_tokens, max_tokens, eos, extra_stop_ids, allocator),

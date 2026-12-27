@@ -1966,7 +1966,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     // One sequence: the model's default fitted to the card, or `-c`. A file
     // that cannot be inspected fails to load below with its own error.
     var max_ctx = default_ctx;
-    if (comptime gpu.is_rocm) if (loader_cuda_mod.inspectModel(model_path, allocator, nativeRocmBudget(&device))) |inspection| {
+    if (comptime checks_card_memory) if (loader_cuda_mod.inspectModel(model_path, allocator, nativeRocmBudget(&device))) |inspection| {
         const kv_cache = host_io.getenv("ZINC_KV_CACHE");
         if (config.context_length == null)
             max_ctx = fitDefaultContext(inspection.config, inspection.weights_bytes, inspection.placement.host_embeddings, default_ctx, 1, kv_cache, device.totalMemory(), inspection.inkling)
@@ -2775,6 +2775,11 @@ fn fitLoadedContext(cfg: @import("model/config.zig").ModelConfig, inkling: ?inkl
     return context;
 }
 
+/// Native backends that check a planned context against the card's memory
+/// before they allocate it. On Level Zero nothing below would refuse one: xe
+/// evicts other buffers, the desktop's too, to make room for the next.
+const checks_card_memory = gpu.is_rocm or gpu.is_level_zero;
+
 /// What an explicit `-c` plans on the card (explicitContextVerdict).
 const ContextVerdict = union(enum) {
     /// The estimate and the usual headroom fit, or nothing is modelled.
@@ -2795,7 +2800,7 @@ const ContextVerdict = union(enum) {
 /// estimates and `-c` is the operator's (the 16 GB path's tested 2,048
 /// tokens among them).
 fn explicitContextVerdict(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64) ContextVerdict {
-    if (!gpu.is_rocm or !native_memory_estimate.scratchModelled(cfg)) return .fits;
+    if (!checks_card_memory or !native_memory_estimate.scratchModelled(cfg)) return .fits;
     const format = native_memory_estimate.resolveFormat(cfg, weights_bytes, context, kv_cache, autoQ8(cfg, slots), host_embeddings, device_bytes) catch return .fits;
     const planned = native_memory_estimate.estimate(cfg, weights_bytes, context, slots, format, host_embeddings) catch return .fits;
     if (planned.estimated_total_bytes +| native_memory_estimate.fit_headroom_bytes <= device_bytes) return .fits;
@@ -2813,7 +2818,7 @@ fn explicitContextVerdict(cfg: @import("model/config.zig").ModelConfig, weights_
 /// Inkling 2 Mini (`inkling`) follows the same rule with its own estimate
 /// (native_memory_estimate.checkInklingContext).
 fn checkExplicitContext(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, inkling: ?inkling_model.Layout) error{ContextDoesNotFit}!void {
-    if (!gpu.is_rocm) return;
+    if (!checks_card_memory) return;
     if (inkling) |layout| return checkExplicitInklingContext(layout, weights_bytes, context, device_bytes);
     const mib = 1024 * 1024;
     switch (explicitContextVerdict(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes)) {
@@ -3029,7 +3034,7 @@ fn plannedSlotBytes(cfg: @import("model/config.zig").ModelConfig, weights_bytes:
 /// GiB of K/V beside 17 GiB of weights. Null when they allocate, or when the
 /// forward's memory is not modelled.
 fn slotOverflow(cfg: @import("model/config.zig").ModelConfig, weights_bytes: u64, host_embeddings: bool, context: u32, slots: u32, kv_cache: ?[]const u8, device_bytes: u64, whole: bool) ?struct { need: u64, most: u32 } {
-    if (!gpu.is_rocm or slots < 2 or !native_memory_estimate.scratchModelled(cfg)) return null;
+    if (!checks_card_memory or slots < 2 or !native_memory_estimate.scratchModelled(cfg)) return null;
     const need = plannedSlotBytes(cfg, weights_bytes, host_embeddings, context, slots, kv_cache, device_bytes, !whole) orelse return null;
     if (need <= device_bytes) return null;
     const Planned = struct {
@@ -3412,6 +3417,21 @@ test "without --parallel, a Qwen hybrid serves the most slots whose whole plan f
     try std.testing.expectEqual(kv_storage_mod.Format.q8, try planKvFormat(.{ .slots = 1, .context = 131072 }, cfg, weights, false, null, card));
     // An asked-for count that allocates is the operator's.
     try std.testing.expectEqual(@as(u32, 4), (try fittedServePlan(.{ .context_length = 24576, .max_parallel_explicit = true }, cfg, weights, .{}, 24576, null, card, null)).slots);
+}
+
+test "Level Zero refuses a context past the card and lowers its default slots" {
+    if (!gpu.is_level_zero) return error.SkipZigTest;
+    // The 9B on a 16 GB card. Its K/V stay F32 at any length, 64 KiB a token.
+    const cfg = native_memory_estimate.testHybrid(.b9, 0);
+    const weights = 5_680_522_464;
+    const card = 17_095_983_104;
+    const refused = explicitContextVerdict(cfg, weights, false, 262144, 1, null, card).refused;
+    try std.testing.expectEqual(kv_storage_mod.Format.f32, refused.format);
+    try std.testing.expect(explicitContextVerdict(cfg, weights, false, refused.fit.?, 1, null, card) == .fits);
+    // Four default slots become what fits.
+    try std.testing.expectEqual(@as(u32, 1), slotOverflow(cfg, weights, false, 65536, 4, null, card, false).?.most);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 65536 }, try fittedServePlan(.{ .context_length = 65536 }, cfg, weights, .{}, 65536, null, card, null));
+    try std.testing.expectEqual(@as(u32, 4), (try fittedServePlan(.{}, cfg, weights, .{}, native_fallback_context, null, card, null)).slots);
 }
 
 test "Gemma 4 31B serves one slot at its default, fitted to the card on Q8" {
@@ -5948,6 +5968,15 @@ pub fn main(process_init: std.process.Init) !void {
             if (config.profile) {
                 engine.enableValidationDiagnostics();
             }
+        }
+
+        // A numerics check in place of the prompt, as on the native backends.
+        if (host_io.getenv("ZINC_TF_SCORE")) |path| {
+            var scorer = forward_mod.Scorer.init(&engine, allocator);
+            defer scorer.deinit();
+            const out_path = if (host_io.getenv("ZINC_TF_OUT")) |o| try allocator.dupe(u8, o) else try teacher_force.defaultOutPath(allocator, path);
+            defer allocator.free(out_path);
+            return teacher_force.run(&scorer, path, out_path, engine.contextCapacity(), kl_eval.LogitAdjust.of(model.config), null, allocator);
         }
 
         // Initialize native BPE tokenizer from GGUF metadata
