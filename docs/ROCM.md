@@ -84,7 +84,7 @@ per slot**, even with `-c 0`. Managed Qwen4 35B-A3B defaults to 1,048,576 tokens
 (393,216 up to 0.6.0), Qwen 3.5, 3.6 and 3.8 and Inkling to 262,144, managed
 Gemma 4 26B-A4B to 262,144 with F32 K/V, 31B to 262,144 with Q8 past 131,072
 tokens where F32 cannot fit, and Muse Glimmer 1.5 30B to 524,288 in each of four
-slots, or in one on a 16 GB card (262,144 in 0.6.0).
+slots, which share the memory of a 16 GB card (262,144 in 0.6.0, and one slot there).
 Qwen 3.5-3.8, Inkling and Gemma 4 lower theirs to what fits the card
 ([Qwen](ROCM_NATIVE_CONTEXT.md#qwen-35-36-and-38-the-262144-token-default),
 [Inkling](ROCM_NATIVE_CONTEXT.md#inkling-2-mini-the-262144-token-default));
@@ -110,9 +110,10 @@ Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Since 0.6.0,
-Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
-524,288 tokens on a 32 GB card and one on a 16 GB card, and in builds after 0.6.0
-it [reads pictures](ROCM_GLIMMER.md#pictures) there, as [Qwen4 does](#pictures). On the ordinary engine,
+Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md). In builds after
+0.6.0 that has four slots of 524,288 tokens, which
+[share the memory](ROCM_GLIMMER.md#several-requests) of a 16 GB card, and
+[reads pictures](ROCM_GLIMMER.md#pictures), as [Qwen4 does](#pictures). On the ordinary engine,
 which `ZINC_GLIMMER_PACKED=0` selects, it has one slot; given `--parallel`, each gets 2,048 tokens
 unless `-c` says otherwise.
 Without `--parallel`, Qwen 3.5-3.8 take as many of the default four slots as the
@@ -131,8 +132,8 @@ health, and installed-model switching. Qwen4 requests sample with
 ## Larger models on the RX 9070 XT
 
 ZINC runs three models larger than the 16 GB RX 9070 XT on it, with one request
-slot. Leave the context at its default: each managed Q4_K_M checkpoint starts at
-a size tested on that card.
+slot, or four for Muse Glimmer 1.5. Leave the context at its default: each managed
+Q4_K_M checkpoint starts at a size tested on that card.
 
 | Model                    | Default context | What leaves the card                                            |
 | ------------------------ | --------------: | --------------------------------------------------------------- |

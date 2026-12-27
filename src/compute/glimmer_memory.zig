@@ -2,13 +2,14 @@
 //! them beside the weights.
 //! @section Inference Runtime
 //!
-//! The global layers' caches start as addresses for the whole context and get
-//! device memory as the texts grow (`Pages`). When none is left, feed-forward
-//! matrices make room (`Matrices`): one that is away stays in host memory, and
-//! the GPU's copy engine brings it ahead of each launch that reads it, while
-//! the launches before that one run. A pass reads them all in turn, so what
-//! comes next is always known, and the copies use the time between two passes
-//! too. They slow a pass down only where they take longer than all the rest.
+//! The slots' caches start as addresses for whole contexts. A slot gets device
+//! memory when a text comes to it, and more as that grows (`Pages`). When none
+//! is left, feed-forward matrices make room (`Matrices`): one that is away
+//! stays in host memory, and the GPU's copy engine brings it ahead of each
+//! launch that reads it, while the launches before that one run. A pass reads
+//! them all in turn, so what comes next is always known, and the copies use the
+//! time between two passes too. They slow a pass down only where they take
+//! longer than all the rest.
 const std = @import("std");
 const buffer = @import("../cuda/buffer.zig");
 const shim = @import("../cuda/c.zig").shim;
@@ -24,7 +25,7 @@ pub const n_layers = 52;
 const kv_heads = 2;
 const pieces = n_layers / 4 * kv_heads;
 /// Bytes of a cache block, the keys and values of 16 positions of a K/V head,
-/// and of the scales of those, which have their memory from the start.
+/// and of the scales of those.
 pub const block_bytes = 4096;
 pub const scale_bytes = 64;
 
@@ -173,16 +174,24 @@ pub const Matrices = struct {
     }
 };
 
-/// The global layers' caches, [layer][slot][K/V head][block], as addresses for
-/// the whole context, of which the first positions of each slot have memory.
+/// The slots' device memory, where it does not hold every slot's whole context:
+/// their caches are addresses at first (buffer.reserveBuffer). A slot that has
+/// a text has its `rests`. The global layers' rows, [layer][slot][K/V head][block]
+/// in `cache`, get memory as the text grows.
 pub const Pages = struct {
     ctx: ?*shim.CudaCtx,
     cache: *const Buffer,
     slots: u32,
     /// Bytes of a K/V head's blocks for a slot's whole context: whole pages.
     piece_bytes: usize,
-    /// Steps of positions that have memory, by slot.
+    /// The rings, the drafter's, and the scales of the global layers' rows.
+    rests: [3]Rest = @splat(.{}),
+    /// Whether a slot has those, and how many steps of positions have memory.
+    open: [plan.max_tree]bool = @splat(false),
     steps: [plan.max_tree]u32 = @splat(0),
+
+    /// What else a slot needs, by layer and slot: `bytes` each, in whole pages.
+    pub const Rest = struct { cache: *const Buffer = &none, layers: u32 = 0, bytes: usize = 0 };
 
     /// Positions that get their memory together, a page of each piece. Attention
     /// loads whole strides of 64 positions, and none reaches into the next step.
@@ -193,25 +202,45 @@ pub const Pages = struct {
         return std.math.divCeil(u32, rows, step) catch unreachable;
     }
 
-    /// Blocks of the context in whole pages.
+    /// Blocks of the context, so many that a slot's scales in a layer are whole pages.
     pub fn blocksOf(tokens: u32) u32 {
-        return @intCast(std.mem.alignForward(usize, std.math.divCeil(u32, tokens, plan.block) catch unreachable, buffer.map_page / block_bytes));
+        return @intCast(std.mem.alignForward(usize, std.math.divCeil(u32, tokens, plan.block) catch unreachable, buffer.map_page / scale_bytes / kv_heads));
     }
 
-    /// The largest context, in steps of 8,192 tokens, of which `slots` slots fill
-    /// `bytes`, with the scales.
-    pub fn mostTokens(bytes: u64, slots: u32, most: u32) u32 {
-        return @intCast(@min(most, bytes / slots / (pieces * step_bytes / block_bytes * (block_bytes + scale_bytes)) * step));
+    /// Bytes of a slot's scales in a layer.
+    pub fn scalesOf(blocks: u32) usize {
+        return @as(usize, kv_heads) * blocks * scale_bytes;
     }
 
-    /// Device memory of a slot's first `steps` steps, and of all that have some.
-    pub fn bytesOf(self: *const Pages, steps: u32) u64 {
-        return pieces * @min(@as(u64, steps) * step_bytes, self.piece_bytes);
+    /// The longest context up to `most`, in steps of 8,192 tokens, that a slot
+    /// can fill with `bytes`, of which its rings take `rings`.
+    pub fn mostTokens(bytes: u64, rings: u64, most: u32) u32 {
+        var steps = stepsFor(most);
+        while (steps > 0) : (steps -= 1) {
+            const tokens = @min(most, steps * step);
+            if (rings + n_layers / 4 * scalesOf(blocksOf(tokens)) + pieces * @as(u64, steps) * step_bytes <= bytes) return tokens;
+        }
+        return 0;
+    }
+
+    /// What the rings take of that.
+    pub fn ringBytes(self: *const Pages) u64 {
+        return self.rests[0].layers * self.rests[0].bytes + self.rests[1].layers * self.rests[1].bytes;
+    }
+
+    /// Device memory of a slot whose text has `steps` steps, and what a slot has now.
+    pub fn bytesWith(self: *const Pages, steps: u32) u64 {
+        var sum: u64 = pieces * @min(@as(u64, steps) * step_bytes, self.piece_bytes);
+        for (self.rests) |r| sum += r.layers * r.bytes;
+        return sum;
+    }
+    pub fn bytesOf(self: *const Pages, slot: u32) u64 {
+        return if (self.open[slot]) self.bytesWith(self.steps[slot]) else 0;
     }
 
     pub fn mapped(self: *const Pages) u64 {
         var sum: u64 = 0;
-        for (self.steps[0..self.slots]) |steps| sum += self.bytesOf(steps);
+        for (0..self.slots) |slot| sum += self.bytesOf(@intCast(slot));
         return sum;
     }
 
@@ -227,7 +256,10 @@ pub const Pages = struct {
     /// Give a slot memory until it has `steps` steps, or, if that fails, no more than before.
     pub fn grow(self: *Pages, slot: u32, steps: u32) !void {
         const had = self.steps[slot];
-        errdefer self.cut(slot, had);
+        const opens = !self.open[slot];
+        errdefer if (opens) self.close(slot) else self.cut(slot, had);
+        self.open[slot] = true;
+        if (opens) for (self.rests) |r| for (0..r.layers) |layer| try buffer.mapPages(self.ctx, r.cache, (layer * self.slots + slot) * r.bytes, r.bytes);
         for (had..steps) |at| for (0..pieces) |piece| {
             const range = self.rangeOf(slot, piece, @intCast(at));
             if (range.end > range.first) try buffer.mapPages(self.ctx, self.cache, range.first, range.end - range.first);
@@ -237,11 +269,23 @@ pub const Pages = struct {
 
     /// Free the memory of a slot's steps from `steps` on.
     pub fn cut(self: *Pages, slot: u32, steps: u32) void {
-        for (0..pieces) |piece| {
-            const first = self.rangeOf(slot, piece, steps).first;
-            const end = self.rangeOf(slot, piece, 0).first + self.piece_bytes;
-            if (first < end) buffer.unmapRange(self.ctx, self.cache, first, end);
-        }
+        self.free(slot, steps, false);
+    }
+
+    /// Free all of a slot's memory.
+    pub fn close(self: *Pages, slot: u32) void {
+        self.free(slot, 0, true);
+        self.open[slot] = false;
+    }
+
+    fn free(self: *Pages, slot: u32, steps: u32, rests: bool) void {
+        var gone = buffer.Unmapping(pieces + 2 * n_layers){};
+        for (0..pieces) |piece| gone.add(self.cache, self.rangeOf(slot, piece, steps).first, self.rangeOf(slot, piece, 0).first + self.piece_bytes);
+        if (rests) for (self.rests) |r| for (0..r.layers) |layer| {
+            const first = (layer * self.slots + slot) * r.bytes;
+            gone.add(r.cache, first, first + r.bytes);
+        };
+        gone.run(self.ctx);
         self.steps[slot] = steps;
     }
 };
@@ -280,26 +324,45 @@ test "as many matrices leave as a text needs" {
 }
 
 test "every slot's pages are its own, and hold its context" {
-    for ([_]u32{ 1, 3 }) |slots| for ([_]u32{ 4096, 100_000, 262_144 }) |tokens| {
-        const p = Pages{ .ctx = null, .cache = undefined, .slots = slots, .piece_bytes = @as(usize, Pages.blocksOf(tokens)) * block_bytes };
-        try std.testing.expect(p.piece_bytes % buffer.map_page == 0);
-        try std.testing.expect(p.piece_bytes / block_bytes * plan.block >= std.mem.alignForward(u32, tokens, 64));
+    for ([_]u32{ 1, 3 }) |slots| for ([_]u32{ 4096, 100_000, 262_144, 300_000 }) |tokens| {
+        const blocks = Pages.blocksOf(tokens);
+        const p = Pages{ .ctx = null, .cache = undefined, .slots = slots, .piece_bytes = @as(usize, blocks) * block_bytes };
+        try std.testing.expect(p.piece_bytes % buffer.map_page == 0 and Pages.scalesOf(blocks) % buffer.map_page == 0);
+        try std.testing.expect(blocks * plan.block >= std.mem.alignForward(u32, tokens, 64));
+        const steps: u32 = @intCast(p.piece_bytes / Pages.step_bytes);
+        try std.testing.expect(Pages.stepsFor(tokens) <= steps);
         var end: usize = 0;
         for (0..n_layers / 4) |layer| for (0..slots) |slot| for (0..kv_heads) |head| {
-            for (0..Pages.stepsFor(tokens)) |at| {
+            for (0..steps) |at| {
                 const range = p.rangeOf(@intCast(slot), layer * kv_heads + head, @intCast(at));
                 try std.testing.expectEqual(end, range.first);
                 try std.testing.expect(range.end > range.first and range.end % buffer.map_page == 0);
                 end = range.end;
             }
         };
-        try std.testing.expectEqual(slots * p.bytesOf(Pages.stepsFor(tokens)), end);
+        try std.testing.expectEqual(slots * p.bytesWith(steps), end);
     };
-    // An RX 9070 XT: 1.2 GB beside all weights, and with what the matrices can free.
-    const beside = 1_200_000_000;
+}
+
+test "a slot without a text takes no memory, and one can take nearly all" {
+    const rings = 39 * (2 << 20) + 5 * (8 << 20);
+    var p = Pages{ .ctx = null, .cache = undefined, .slots = 4, .piece_bytes = @as(usize, Pages.blocksOf(524_288)) * block_bytes, .rests = .{
+        .{ .layers = 39, .bytes = 2 << 20 },
+        .{ .layers = 5, .bytes = 8 << 20 },
+        .{ .layers = n_layers / 4, .bytes = Pages.scalesOf(Pages.blocksOf(524_288)) },
+    } };
+    try std.testing.expectEqual(@as(u64, 0), p.mapped());
+    try std.testing.expectEqual(@as(u64, rings), p.ringBytes());
+    p.open[1] = true;
+    p.open[3] = true;
+    p.steps[3] = 64;
+    // 6,760 bytes a token, and what the scales take of a context that is not used up.
+    try std.testing.expectEqual(@as(u64, 2 * (rings + (52 << 20)) + 64 * (52 << 20)), p.mapped());
+    // An RX 9070 XT: 1.32 GB beside all weights, and with what the matrices can free.
+    const beside = 1_320_000_000;
     const most = beside + (n_layers - places) * 68_530_176;
-    try std.testing.expectEqual(@as(u32, 172_032), Pages.mostTokens(beside, 1, 262_144));
-    try std.testing.expectEqual(@as(u32, 262_144), Pages.mostTokens(most, 1, 262_144));
-    try std.testing.expectEqual(@as(u32, 679_936), Pages.mostTokens(most, 1, 1 << 20));
-    try std.testing.expectEqual(@as(u32, 335_872), Pages.mostTokens(most, 2, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 172_032), Pages.mostTokens(beside, rings, 524_288));
+    try std.testing.expectEqual(@as(u32, 524_288), Pages.mostTokens(most, rings, 524_288));
+    try std.testing.expectEqual(@as(u32, 679_936), Pages.mostTokens(most, rings, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 0), Pages.mostTokens(rings, rings, 1 << 20));
 }

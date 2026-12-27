@@ -261,11 +261,13 @@ pub const Cache = struct {
     blocks: Buffer = none,
     scales: Buffer = none,
 
-    /// `reserved`: the blocks get addresses only (memory.Pages).
-    pub fn init(ctx: ?*shim.CudaCtx, count: usize, reserved: bool) !Cache {
-        var self = Cache{ .blocks = try (if (reserved) buffer.reserveBuffer(ctx, count * block_bytes) else buffer.createBuffer(ctx, count * block_bytes)) };
+    /// What gets addresses only, for `memory.Pages` to put memory behind.
+    pub const Reserved = enum { nothing, blocks, everything };
+
+    pub fn init(ctx: ?*shim.CudaCtx, count: usize, reserved: Reserved) !Cache {
+        var self = Cache{ .blocks = try (if (reserved != .nothing) buffer.reserveBuffer(ctx, count * block_bytes) else buffer.createBuffer(ctx, count * block_bytes)) };
         errdefer self.deinit();
-        self.scales = try buffer.createBuffer(ctx, count * scale_bytes);
+        self.scales = try (if (reserved == .everything) buffer.reserveBuffer(ctx, count * scale_bytes) else buffer.createBuffer(ctx, count * scale_bytes));
         return self;
     }
 
@@ -283,11 +285,22 @@ pub const Cache = struct {
     }
 };
 
-/// Bytes of a slot's ring in one sliding layer, and how many layers slide.
-const ring_bytes = kv_heads * (plan.ring / plan.block) * (block_bytes + scale_bytes);
 const sliding_layers = n_layers - n_layers / 4;
 const global_layers = n_layers / 4;
-const slot_memory = plan.SlotMemory{ .fixed = sliding_layers * ring_bytes, .per_block = global_layers * kv_heads * (block_bytes + scale_bytes) };
+/// Blocks of a slot's ring in one sliding layer.
+const ring_blocks = kv_heads * (plan.ring / plan.block);
+const row_bytes = global_layers * kv_heads * (block_bytes + scale_bytes);
+
+/// While so many matrices are away, a pass has them all in time over PCIe 4.0
+/// x16: a copy takes 2.4 ms, a pass 24 or more.
+const hidden_away = 9;
+
+/// What a slot takes with a drafter or without one.
+fn slotMemory(drafts: bool) plan.SlotMemory {
+    const Drafter = drafting.Drafter;
+    const blocks = sliding_layers * ring_blocks + @as(u64, if (drafts) Drafter.ring_layers * Drafter.ring_blocks else 0);
+    return .{ .fixed = blocks * (block_bytes + scale_bytes), .per_block = row_bytes };
+}
 
 /// Bytes of a layer's packed matrices: front, out, gate_up and down.
 const layer_sizes = [_]usize{ panelBytes(2 * attn_width + 2 * kv_heads * head_dim, width), panelBytes(width, attn_width), panelBytes(2 * inner, width), panelBytes(width, inner) };
@@ -381,15 +394,22 @@ pub const ForwardGlimmer = struct {
     sliding: Cache = .{},
     global: Cache = .{},
     context_blocks: u32,
-    /// Where the caches and the weights do not all fit (glimmer_memory.zig):
-    /// what gives `global` its memory, how much there is of it while every
-    /// layer's `down` is on the device, and what sends those away. At least
-    /// `least_away` are (ZINC_GLIMMER_AWAY, to try it out on any card).
+    /// Where the slots' contexts and the weights do not all fit
+    /// (glimmer_memory.zig): what gives the caches their memory, how much there
+    /// is of it while every layer's `down` is on the device, how much more if
+    /// they leave, and what sends them away. At least `least_away` are
+    /// (ZINC_GLIMMER_AWAY, to try it out on any card).
     pages: ?memory.Pages = null,
     cache_room: i64 = 0,
+    leave: i64 = 0,
     others: i64 = std.math.maxInt(i64),
     matrices: memory.Matrices,
     least_away: u32,
+    /// What each slot's request does. Only a server says so (keepPrompts).
+    use: [plan.max_tree]Use = @splat(.runs),
+    /// When that began, counted in changes.
+    used_at: [plan.max_tree]u64 = @splat(0),
+    changes: u64 = 0,
     /// Keys and values of a tree's rows, [layer][row][K/V head], and the
     /// blocks they make with what the caches hold, [row][K/V head][2].
     records: Buffer = none,
@@ -557,9 +577,9 @@ pub const ForwardGlimmer = struct {
         try self.matrices.set(self.awayWith(0) orelse return error.ContextDoesNotFit);
         log.info("Muse Glimmer 1.5, packed 4-bit weights: {d} slot(s) of {d} tokens, {d} rows a pass", .{ slots, self.max_ctx, max_rows });
         // tools/benchmark_matched_mtp.py takes the format from here.
-        log.info("KV cache: q8, {d} bytes a token", .{slot_memory.per_block / plan.block});
-        if (self.pages != null) {
-            const beside = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room)), 1, slots * self.max_ctx);
+        log.info("KV cache: q8, {d} bytes a token", .{slotMemory(false).per_block / plan.block});
+        if (self.pages) |*pages| {
+            const beside = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room)), pages.ringBytes(), self.max_ctx);
             if (beside > 0)
                 log.info("Up to {d} tokens of text fit beside all weights. With more in the slots, passes bring part of the weights from host memory: more of them, the more text there is", .{beside})
             else
@@ -568,6 +588,10 @@ pub const ForwardGlimmer = struct {
         }
         return self;
     }
+
+    /// A slot without a request gives its memory to others that need it, and so
+    /// does one whose request waits, if nothing else helps.
+    const Use = enum { idle, waits, runs };
 
     pub fn deinit(self: *ForwardGlimmer) void {
         _ = shim.rocm_direct_launches(self.ctx, 0);
@@ -723,41 +747,65 @@ pub const ForwardGlimmer = struct {
     // ---- state --------------------------------------------------------------
 
     /// Take `asked` tokens a slot, or as many as fit up to `default_context`.
-    /// Where that is too much beside the weights, the global layers' caches get
-    /// their memory as the texts grow, and matrices make room for them.
+    /// Where the slots' contexts are too much beside the weights, they share the
+    /// memory: a slot gets what its text needs, and matrices make room for that.
     fn fitContext(self: *ForwardGlimmer, asked: ?u32, trained: u32) !void {
-        const free = self.freeMemory();
+        const slot = slotMemory(self.drafter != null);
         const want = asked orelse @min(trained, default_context);
-        if (self.matrices.away == 0 and self.least_away == 0 and fitsWhole(shim.cuda_free_memory(self.ctx), want, asked != null, self.slots, trained)) {
+        const limit = textLimit();
+        if (self.matrices.away == 0 and self.least_away == 0 and limit == null and
+            fitsWhole(slot, shim.cuda_free_memory(self.ctx), want, asked != null, self.slots, trained))
+        {
             self.max_ctx = want;
             self.context_blocks = plan.SlotMemory.blocksOf(want);
             return;
         }
-        self.cache_room = free - @as(i64, @intCast(self.slots * slot_memory.fixed));
-        const leave: i64 = if (loader.hostMemoryFits(most_away_bytes)) @intCast(self.matrices.mostFreed()) else 0;
-        const most = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room + leave)), self.slots, trained);
+        // The scales of the rings have their memory from the start.
+        const rings = slot.fixed / (block_bytes + scale_bytes) * block_bytes;
+        self.cache_room = self.freeMemory() - @as(i64, @intCast(self.slots * (slot.fixed - rings)));
+        if (loader.hostMemoryFits(most_away_bytes)) self.leave = @intCast(self.matrices.mostFreed());
+        if (limit) |bytes| {
+            self.cache_room = @min(self.cache_room, bytes);
+            self.leave = 0;
+        }
+        const most = memory.Pages.mostTokens(@intCast(@max(0, self.cache_room + self.leave)), rings, trained);
         if (most == 0) {
-            log.err("The {d} MiB beside the weights are too few for {d} slot(s); pass a smaller --parallel", .{ @divTrunc(free, 1 << 20), self.slots });
+            log.err("The {d} MiB beside the weights are too few for a text", .{@divTrunc(self.cache_room, 1 << 20)});
             return error.ContextDoesNotFit;
         }
         if (asked) |tokens| if (tokens > most) {
-            log.err("-c {d} does not fit: this card holds {d} tokens for each of {d} slot(s); pass -c {d} or less, or a smaller --parallel", .{ tokens, most, self.slots, most });
+            log.err("-c {d} does not fit: this card holds a text of {d} tokens; pass -c {d} or less", .{ tokens, most, most });
             return error.ContextDoesNotFit;
         };
         self.max_ctx = @min(want, most);
         self.context_blocks = memory.Pages.blocksOf(self.max_ctx);
-        self.cache_room -= @as(i64, self.slots) * global_layers * kv_heads * self.context_blocks * scale_bytes;
-        self.pages = .{ .ctx = self.ctx, .cache = &self.global.blocks, .slots = self.slots, .piece_bytes = @as(usize, self.context_blocks) * block_bytes };
-        // What every slot's whole context takes: no text shall fail for want of host memory once it runs.
-        const all = self.slots * self.pages.?.bytesOf(memory.Pages.stepsFor(self.max_ctx));
-        try self.matrices.copyOut(self.awayWith(@intCast(all)) orelse return error.ContextDoesNotFit);
+        self.pages = .{
+            .ctx = self.ctx,
+            .cache = &self.global.blocks,
+            .slots = self.slots,
+            .piece_bytes = @as(usize, self.context_blocks) * block_bytes,
+            .rests = .{
+                .{ .cache = &self.sliding.blocks, .layers = sliding_layers, .bytes = ring_blocks * block_bytes },
+                if (self.drafter) |*d| .{ .cache = &d.cache.blocks, .layers = drafting.Drafter.ring_layers, .bytes = drafting.Drafter.ring_blocks * block_bytes } else .{},
+                .{ .cache = &self.global.scales, .layers = global_layers, .bytes = memory.Pages.scalesOf(self.context_blocks) },
+            },
+        };
+        // No text shall fail for want of host memory once it runs.
+        const all = self.slots * self.pages.?.bytesWith(memory.Pages.stepsFor(self.max_ctx));
+        try self.matrices.copyOut(self.awayWith(@min(@as(i64, @intCast(all)), self.cache_room + self.leave)) orelse return error.ContextDoesNotFit);
     }
 
     /// Whether `slots` slots of `tokens` each fit `free` bytes and leave some
     /// for later: more if nobody asked for so many.
-    fn fitsWhole(free: u64, tokens: u32, asked: bool, slots: u32, trained: u32) bool {
+    fn fitsWhole(slot: plan.SlotMemory, free: u64, tokens: u32, asked: bool, slots: u32, trained: u32) bool {
         const spare = @as(u64, if (asked) 256 else 1024) << 20;
-        return tokens <= slot_memory.mostTokens(free -| spare, slots, trained);
+        return tokens <= slot.mostTokens(free -| spare, slots, trained);
+    }
+
+    /// ZINC_GLIMMER_TEXT_MB: the slots share so many MiB, and no matrix makes
+    /// room for them, to try that out on any card.
+    fn textLimit() ?i64 {
+        return @as(i64, std.fmt.parseInt(u32, host_io.getenv("ZINC_GLIMMER_TEXT_MB") orelse return null, 10) catch return null) << 20;
     }
 
     /// What a server takes once every slot's text is as long as its context, for
@@ -788,19 +836,23 @@ pub const ForwardGlimmer = struct {
         p.weights = panelBytes(headPanels(vocab) * panel_rows, width) + if (small_card) 0 else tables;
         for (layer_sizes) |bytes| p.weights += n_layers * bytes;
         if (drafts) p.weights += Drafter.weight_bytes;
-        const rings = slots * (slot_memory.fixed + @as(u64, if (drafts) Drafter.ring_layers * Drafter.ring_bytes else 0));
-        const left = free -| (p.weights + p.state + rings);
-        var room = left -| headroom;
-        const whole = fitsWhole(left + slots * slot_memory.fixed, p.context, asked != null, slots, trained);
-        if (!whole) {
-            const most = memory.Pages.mostTokens(room + if (host_fits) matrices.mostFreed() else 0, slots, trained);
-            // What this misses by a step or two may fit the engine's own numbers.
-            if (most == 0 or (asked orelse 0) > most + 8192) return null;
-            p.context = asked orelse @min(p.context, most);
-        } else room = std.math.maxInt(u64);
-        const texts = slots * slot_memory.per_block * plan.SlotMemory.blocksOf(p.context);
-        p.caches = rings + texts;
-        const away = matrices.awayFor(texts -| room) orelse n_layers;
+        const slot = slotMemory(drafts);
+        const left = free -| (p.weights + p.state);
+        if (fitsWhole(slot, left, p.context, asked != null, slots, trained)) {
+            p.caches = slots * (slot.fixed + slot.per_block * plan.SlotMemory.blocksOf(p.context));
+            if (small_card) p.host = tables;
+            return p;
+        }
+        // The slots share what the weights leave, and what matrices leave for them.
+        const room = left -| headroom;
+        const all = room + if (host_fits) matrices.mostFreed() else 0;
+        const most = memory.Pages.mostTokens(all, slot.fixed, trained);
+        // What this misses by a step or two may fit the engine's own numbers.
+        if (most == 0 or (asked orelse 0) > most + 8192) return null;
+        p.context = asked orelse @min(p.context, most);
+        const texts = slots * (slot.fixed + slot.per_block * memory.Pages.blocksOf(p.context));
+        p.caches = @min(all, texts);
+        const away = matrices.awayFor(p.caches -| room) orelse n_layers;
         p.weights -= (away -| memory.places) * matrices.bytes;
         p.host = away * matrices.bytes + if (small_card) tables else 0;
         return p;
@@ -828,24 +880,27 @@ pub const ForwardGlimmer = struct {
     fn awayWith(self: *const ForwardGlimmer, more: i64) ?u32 {
         const pages = if (self.pages) |*p| p else return self.least_away;
         const short = @as(i64, @intCast(pages.mapped())) + more - self.cache_room;
+        if (short > self.leave) return null;
         return @max(self.least_away, self.matrices.awayFor(@intCast(@max(0, short))) orelse return null);
     }
 
-    /// The same if a slot had `steps` steps of memory.
+    /// The same if a slot's text had `steps` steps of memory.
     fn awayWithSteps(self: *const ForwardGlimmer, slot: u32, steps: u32) ?u32 {
         const pages = &self.pages.?;
-        return self.awayWith(@as(i64, @intCast(pages.bytesOf(steps))) - @as(i64, @intCast(pages.bytesOf(pages.steps[slot]))));
+        return self.awayWith(@as(i64, @intCast(pages.bytesWith(steps))) - @as(i64, @intCast(pages.bytesOf(slot))));
     }
 
-    /// Give the first `rows` positions of a slot's text memory in the global
-    /// layers' caches. If `anew`, the text is another one, and the rest of what
-    /// the last one had is free again.
+    /// Give a slot's text memory for its first `rows` positions. If `anew`, the
+    /// text is another one, and the rest of what the last one had is free again.
+    /// Texts that no request uses now make room before matrices whose absence
+    /// slows the others down.
     fn makeRoom(self: *ForwardGlimmer, slot: u32, rows: u32, anew: bool) !void {
         const pages = if (self.pages) |*p| p else return;
         var steps = memory.Pages.stepsFor(rows);
         const had = pages.steps[slot];
+        const opens = !pages.open[slot];
         if (steps < had and anew) steps = self.stepsToKeep(slot, steps);
-        if (steps == had or (steps < had and !anew)) return;
+        if (!opens and (steps == had or (steps < had and !anew))) return;
         var timer = try host_io.Timer.start();
         defer log.debug("Slot {d}: memory for {d} tokens in {d:.1} ms, {d} of {d} matrices away", .{
             slot, pages.steps[slot] * memory.Pages.step, @as(f64, @floatFromInt(timer.read())) / std.time.ns_per_ms, self.matrices.away, n_layers,
@@ -855,13 +910,74 @@ pub const ForwardGlimmer = struct {
             return self.matrices.set(self.awayWith(0) orelse self.matrices.away);
         }
         while (true) {
-            const away = self.awayWithSteps(slot, steps) orelse {
-                log.err("No device memory for {d} tokens in slot {d}: other programs have taken it", .{ rows, slot });
+            const away = self.awayWithSteps(slot, steps);
+            if ((away == null or away.? > @max(self.least_away, hidden_away)) and self.vacate(.idle, slot)) continue;
+            if (away == null and self.vacate(.waits, slot)) continue;
+            // Beside other requests this one can go on later (a server's makeWay).
+            try self.matrices.set(away orelse {
+                if (pages.mapped() == pages.bytesOf(slot)) log.err("No device memory for {d} tokens: other programs have taken it", .{rows});
                 return error.OutOfMemory;
-            };
-            try self.matrices.set(away);
+            });
             if (pages.grow(slot, steps)) break else |_| self.cache_room -= @intCast(4 * self.matrices.bytes);
         }
+        if (opens) try self.clearScales(slot);
+    }
+
+    /// Take the memory of one other slot whose request does `use`. Its text goes
+    /// to system memory: of those without a request the one that has had none the
+    /// longest, and of those that wait the last to begin.
+    fn vacate(self: *ForwardGlimmer, use: Use, except: u32) bool {
+        const pages = &self.pages.?;
+        var best: ?u32 = null;
+        for (0..self.slots) |i| {
+            const slot: u32 = @intCast(i);
+            if (slot == except or self.use[slot] != use or !pages.open[slot]) continue;
+            if (best == null or (self.used_at[slot] < self.used_at[best.?]) == (use == .idle)) best = slot;
+        }
+        const slot = best orelse return false;
+        self.dropPending(slot);
+        self.texts.leave(.{ .engine = self }, slot);
+        pages.close(slot);
+        return true;
+    }
+
+    fn setUse(self: *ForwardGlimmer, slot: u32, use: Use) void {
+        self.use[slot] = use;
+        self.changes += 1;
+        self.used_at[slot] = self.changes;
+    }
+
+    /// A server's request takes the slot, or leaves it.
+    pub fn enterSlot(self: *ForwardGlimmer, slot: u32) void {
+        self.setUse(slot, .waits);
+    }
+    pub fn leaveSlot(self: *ForwardGlimmer, slot: u32) void {
+        self.setUse(slot, .idle);
+    }
+
+    /// Whether a slot's text can have `rows` tokens beside those that the slots
+    /// `beside` have now, also while its pictures are read.
+    pub fn fits(self: *const ForwardGlimmer, slot: u32, rows: u32, has_pictures: bool, beside: []const u32) bool {
+        const pages = if (self.pages) |*p| p else return true;
+        var bytes = pages.bytesWith(memory.Pages.stepsFor(@min(rows, self.max_ctx)));
+        if (has_pictures) bytes += vision.Encoder.most_device_bytes;
+        for (beside) |other| if (other != slot) {
+            bytes += pages.bytesOf(other);
+        };
+        return bytes <= @max(0, self.cache_room + self.leave);
+    }
+
+    /// Have memory for the first `rows` tokens of a text that runs, between two passes.
+    pub fn holdSlot(self: *ForwardGlimmer, slot: u32, rows: u32) !void {
+        try self.makeRoom(slot, @min(rows, self.max_ctx), false);
+    }
+
+    /// The reply in a slot goes on later, when prefillBatchedSlot gets its whole
+    /// text: another one needs the memory first.
+    pub fn putOff(self: *ForwardGlimmer, slot: u32) void {
+        self.dropPending(slot);
+        self.texts.putOff(.{ .engine = self }, slot);
+        self.setUse(slot, .waits);
     }
 
     /// How much memory a slot keeps when its next text needs `steps` steps: also
@@ -879,10 +995,12 @@ pub const ForwardGlimmer = struct {
 
     fn allocateCaches(self: *ForwardGlimmer) !void {
         const ctx = self.ctx;
-        const sliding_layer = @as(usize, self.slots) * kv_heads * (plan.ring / plan.block);
+        const shared = self.pages != null;
+        const sliding_layer = @as(usize, self.slots) * ring_blocks;
         const global_layer = @as(usize, self.slots) * kv_heads * self.context_blocks;
-        self.sliding = try .init(ctx, sliding_layers * sliding_layer, false);
-        self.global = try .init(ctx, global_layers * global_layer, self.pages != null);
+        self.sliding = try .init(ctx, sliding_layers * sliding_layer, if (shared) .blocks else .nothing);
+        self.global = try .init(ctx, global_layers * global_layer, if (shared) .everything else .nothing);
+        if (self.drafter) |*d| try d.createRings(if (shared) .blocks else .nothing);
         for (&self.layers, 0..) |*layer, l| {
             layer.cache = if (kindOf(l) == .global)
                 try self.global.part(l / 4 * global_layer, global_layer)
@@ -891,7 +1009,19 @@ pub const ForwardGlimmer = struct {
         }
         // Attention multiplies masked positions by zero, so their scales must be numbers. Any byte is one.
         var cmd = try command.beginCommand(ctx);
-        for ([_]*const Buffer{ &self.sliding.scales, &self.global.scales, &self.tails, &self.act_done }) |b| self.clear(&cmd, b);
+        for ([_]*const Buffer{ &self.sliding.scales, &self.tails, &self.act_done }) |b| self.clear(&cmd, b);
+        if (!shared) self.clear(&cmd, &self.global.scales);
+        try finishCommand(&cmd);
+    }
+
+    /// The same for the scales of a slot that has just got its memory.
+    fn clearScales(self: *ForwardGlimmer, slot: u32) !void {
+        const bytes = memory.Pages.scalesOf(self.context_blocks);
+        var parts: [global_layers]Buffer = @splat(none);
+        defer for (&parts) |*b| buffer.freeBuffer(b);
+        for (&parts, 0..) |*b, layer| b.* = try buffer.aliasBuffer(&self.global.scales, (layer * self.slots + slot) * bytes, bytes);
+        var cmd = try self.beginCommand();
+        for (&parts) |*b| self.clear(&cmd, b);
         try finishCommand(&cmd);
     }
 
@@ -1266,6 +1396,7 @@ pub const ForwardGlimmer = struct {
         if (ids.len == 0 or ids.len > self.max_ctx) return error.InvalidGlimmerPass;
         try self.resetSlot(slot);
         const caches = SlotCaches{ .engine = self };
+        self.setUse(slot, .runs);
         const start = try self.texts.begin(caches, slot, ids);
         try self.makeRoom(slot, @intCast(ids.len), true);
         self.repeats[slot] = .{};
@@ -1293,6 +1424,7 @@ pub const ForwardGlimmer = struct {
                 // A prompt that lost what it had read while it paused is read to its end.
                 .pause => if (self.texts.reuse and start >= watch.paused_at) {
                     self.texts.prompted(slot, @intCast(at));
+                    self.setUse(slot, .waits);
                     self.prefill_paused_at = at;
                     return error.PromptPaused;
                 },
@@ -1311,8 +1443,9 @@ pub const ForwardGlimmer = struct {
     /// A server calls this once: texts that lose their slot to another go to
     /// system memory, from where their next turn goes on.
     pub fn keepPrompts(self: *ForwardGlimmer) void {
+        @memset(self.use[0..self.slots], .idle);
         if (!self.texts.reuse) return;
-        const piece = prompt_store.segment_rows / plan.block * slot_memory.per_block;
+        const piece = prompt_store.segment_rows / plan.block * row_bytes;
         const budget = prompt_memory.budget(piece, self.max_ctx);
         if (budget == 0) return;
         self.texts.keepTexts(budget, piece);
@@ -1332,6 +1465,11 @@ pub const ForwardGlimmer = struct {
     /// The slot's request is over. Its text stays for a next prompt to go on from.
     pub fn resetSlot(self: *ForwardGlimmer, slot: u32) !void {
         if (slot >= self.slots) return error.InvalidSlot;
+        self.dropPending(slot);
+    }
+
+    /// Rows of the last pass that are not in the slot's caches yet do not get there.
+    fn dropPending(self: *ForwardGlimmer, slot: u32) void {
         var n: u32 = 0;
         for (self.pending[0..self.n_pending], self.pending_ids[0..self.n_pending]) |kept, id| if (kept.slot != slot) {
             self.pending[n] = kept;
@@ -1387,11 +1525,11 @@ pub const ForwardGlimmer = struct {
         const since = self.seen.clock;
         for (self.pictures[slot]) |*p| {
             if (p.end() <= from or p.first >= end or self.seen.get(p.key) != null) continue;
-            try self.encodePicture(p, since);
+            try self.encodePicture(slot, p, since);
         }
     }
 
-    fn encodePicture(self: *ForwardGlimmer, p: *const pictures.Picture, since: u64) !void {
+    fn encodePicture(self: *ForwardGlimmer, slot: u32, p: *const pictures.Picture, since: u64) !void {
         var timer = try host_io.Timer.start();
         if (self.encoder == null) {
             self.encoder = try vision.Encoder.init(self.allocator, self.ctx, self.vision_path orelse return error.PicturesUnavailable);
@@ -1407,9 +1545,12 @@ pub const ForwardGlimmer = struct {
         errdefer self.seen.drop();
         // Matrices make room for the encoder where there is none.
         const bytes = vision.Encoder.deviceBytes(&layout);
+        var away = if (self.pages != null) self.awayWith(@intCast(bytes)) else self.matrices.awayFor(@intCast(@max(0, @as(i64, @intCast(bytes)) - self.freeMemory())));
+        while (away == null) : (away = self.awayWith(@intCast(bytes))) {
+            if (self.pages == null or !self.vacate(.idle, slot) and !self.vacate(.waits, slot)) return error.OutOfMemory;
+        }
         const usual = self.matrices.away;
-        const away = if (self.pages != null) self.awayWith(@intCast(bytes)) else self.matrices.awayFor(@intCast(@max(0, @as(i64, @intCast(bytes)) - self.freeMemory())));
-        try self.matrices.set(@max(usual, away orelse return error.OutOfMemory));
+        try self.matrices.set(@max(usual, away.?));
         defer self.matrices.set(usual) catch |err| log.err("Matrices stay away after a picture: {s}", .{@errorName(err)});
         self.matrices.stop();
         defer self.matrices.restart();
@@ -1464,7 +1605,7 @@ pub const ForwardGlimmer = struct {
         if (self.mtpUnavailableReason() != null) return;
         self.fresh = try buffer.createBuffer(self.ctx, max_rows * @sizeOf(plan.Kept));
         errdefer buffer.freeBuffer(&self.fresh);
-        const short = drafting.Drafter.deviceBytes(self.slots) - self.freeMemory();
+        const short = drafting.Drafter.weight_bytes - self.freeMemory();
         if (short > 0) try self.matrices.set(self.matrices.awayFor(@intCast(short)) orelse return error.OutOfMemory);
         self.drafter = try drafting.Drafter.init(self.allocator, self.ctx, self.drafter_path.?, .{
             .embed = &self.embed,
@@ -1720,16 +1861,16 @@ fn groupsOf(n: u32, size: u32) u32 {
 test "the plan of `zinc --check` is what the engine takes" {
     const Case = struct { asked: ?u32 = null, slots: u32, free: f64, small: bool = false, context: u32, held: f64, host: f64 = 0 };
     // GiB that servers held on 2026-12-27, on an R9700 and an RX 9070 XT, less
-    // the 0.25 that were taken when `zinc --check` had started. The last three
-    // fill the card.
+    // the 0.25 that were taken when `zinc --check` had started. The slots of the
+    // last three share the card, and fill it in the end.
     for ([_]Case{
         .{ .slots = 4, .free = 31.6, .context = 524288, .held = 29.00 },
         .{ .slots = 1, .free = 31.6, .context = 524288, .held = 18.75 },
         .{ .asked = 1048576, .slots = 1, .free = 31.6, .context = 1048576, .held = 22.05 },
         .{ .asked = 16384, .slots = 8, .free = 31.6, .context = 16384, .held = 17.09 },
-        .{ .slots = 8, .free = 31.6, .context = 360448, .held = 31.45, .host = 3.26 },
+        .{ .slots = 8, .free = 31.6, .context = 524288, .held = 31.45, .host = 3.3 },
         .{ .slots = 1, .free = 15.62, .small = true, .context = 524288, .held = 15.45, .host = 3.3 },
-        .{ .slots = 3, .free = 15.62, .small = true, .context = 212992, .held = 15.45, .host = 4.2 },
+        .{ .slots = 4, .free = 15.62, .small = true, .context = 524288, .held = 15.45, .host = 4.2 },
     }) |case| {
         const gib = 1 << 30;
         const p = ForwardGlimmer.planned(202048, 1048576, case.asked, case.slots, @trunc(case.free * gib), case.small, true, true).?;
@@ -1742,5 +1883,5 @@ test "the plan of `zinc --check` is what the engine takes" {
     }
     try std.testing.expect(ForwardGlimmer.planned(202048, 1048576, 700000, 1, 15 << 30, true, true, true) == null);
     // Without memory in the host, only what fits beside all weights.
-    try std.testing.expectEqual(172032, ForwardGlimmer.planned(202048, 1048576, null, 1, 15995 << 20, true, true, false).?.context);
+    try std.testing.expectEqual(163840, ForwardGlimmer.planned(202048, 1048576, null, 1, 15995 << 20, true, true, false).?.context);
 }

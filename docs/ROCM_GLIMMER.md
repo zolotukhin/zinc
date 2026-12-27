@@ -39,21 +39,20 @@ pass` and `KV cache: q8, 6760 bytes a token`.
 ## Context and memory
 
 A slot takes 126 MB, and 6.8 KB for each token of context. Without `-c` every
-slot gets 524,288 tokens, or as many as fit; a `-c` that does not fit is refused
-with the largest that does. The model was trained to 1,048,576. On a 32 GB card
-with nothing else running:
+slot gets 524,288 tokens, or as many as the card can hold of one text; a `-c` that
+does not fit is refused with the largest that does. The model was trained to
+1,048,576. On a 32 GB card with nothing else running:
 
 | Options                   | Context of a slot | VRAM held             |
 | ------------------------- | ----------------- | --------------------- |
 | none (4 slots)            | 524,288           | 29.3 GiB              |
-| `--parallel 8`            | 360,448           | 16.9 GiB at the start |
+| `--parallel 8`            | 524,288           | 15.6 GiB at the start |
 | `--parallel 1`            | 524,288           | 19.0 GiB              |
 | `--parallel 1 -c 1048576` | 1,048,576         | 22.3 GiB              |
 | `--parallel 8 -c 16384`   | 16,384            | 17.3 GiB              |
 
-Eight slots take memory as their texts grow. Together they hold more tokens than fit
-beside the weights, about 298,000 each, so past that, part of the weights moves to
-system memory, as [on a 16 GB card](#on-a-16-gb-card).
+Eight slots of 524,288 tokens do not fit, so they
+[share the memory](#several-requests).
 
 0.6.0 took twice as much for a token and gave a slot 262,144 tokens
 ([Accuracy](#accuracy)).
@@ -69,13 +68,9 @@ only at the end of the last prompt. After a reply of more than about 1,800 token
 next turn therefore reads that reply again, but nothing before it. A conversation that
 still has its slot does not.
 
-With several slots, a long prompt does not hold up the others: it is read for 0.3
-seconds at a time and makes way for their replies and for shorter prompts, as
-[Qwen4's](ROCM.md#qwen4-35b-a3b) is.
-
 ## On a 16 GB card
 
-The weights, the drafter and a text of up to 172,032 tokens fit an RX 9070 XT
+The weights, the drafter and a text of up to 180,224 tokens fit an RX 9070 XT
 together (81,920 in 0.6.0). A longer text takes the place of weights: one matrix after
 another moves to system memory, and in every pass the card fetches those over PCIe
 while it computes with the others. That changes no bit of a result.
@@ -100,18 +95,55 @@ three planted codes were all recalled.
 - **PCIe.** Fetching a matrix takes 2.4 ms on this link, and a pass without any
   about 24 ms, so the first 9 or so arrive while the card computes anyway. A slower
   link brings fewer of them for free, and each further one costs more.
-- **System memory.** 3.5 GB are taken at the start, for every matrix that the
-  longest text would push out and for the vocabulary's tables. With less than 12 GB
-  available the context ends where the weights would have to go.
+- **System memory.** 4.5 GB are taken at the start, for every matrix that texts can
+  push out and for the vocabulary's tables. With less than 12 GB available the context
+  ends where the weights would have to go.
 - **Other programs.** What a desktop holds of the card is left to it, and a quarter
   more. With 1 GB in use, 3 matrices make room for a short text, which costs nothing,
   and the context is 516,096 tokens. With 2.5 GB it is 33 matrices, a third of the
   speed, and 204,800 tokens.
-- **Several requests.** Without `--parallel` there is one slot, because every further
-  one takes 126 MB before its first token. `--parallel 3` gives three slots of 212,992
-  tokens; three short requests get 466 tok/s together.
 
-`-c` takes up to 688,128 tokens for one slot.
+`-c` takes up to 679,936 tokens.
+
+## Several requests
+
+Four requests run at the same time, or up to eight with `--parallel 8`; others wait for
+a slot. A long prompt does not hold up the rest: it is read for 0.3 seconds at a time
+and makes way for replies and for shorter prompts, as
+[Qwen4's](ROCM.md#qwen4-35b-a3b) is.
+
+Where the card cannot hold every slot's whole context, as with 16 GB or with eight
+slots of 524,288 tokens, the slots share its memory. A slot takes 178 MB when a text
+comes to it (124 for the sliding windows, 54 for the scales of 524,288 tokens) and 55 MB
+for every 8,192 tokens of it. So one conversation can have nearly all of the memory, or
+several shorter ones can run side by side. When it runs out,
+
+1. conversations that wait for their next turn move to system memory, and come back with
+   that turn;
+2. weights make room, as they do [for one long text](#on-a-16-gb-card), and even before
+   conversations as long as fetching them costs no time;
+3. a prompt that still finds no room waits for a reply to end, while shorter ones may go
+   before it;
+4. of replies that outgrow all there is, the youngest makes way. Its text moves to
+   system memory, and it goes on from there as soon as there is room.
+
+None of this changes a word of a reply.
+
+On an RX 9070 XT, conversations whose text is already read, and that all ask for a story
+of 400 tokens at the same time (2026-12-27):
+
+| Conversations | Tokens of text in each | Each, tok/s | Together, tok/s | Matrices fetched |
+| ------------: | ---------------------: | ----------: | --------------: | ---------------: |
+|             1 |                    170 |         208 |             199 |                0 |
+|             4 |                    170 |         168 |             588 |                0 |
+|             4 |          12,565-14,670 |         133 |             490 |                0 |
+|             4 |          32,500-39,703 |         142 |             505 |                9 |
+|             4 |          87,112-89,928 |          60 |             201 |               29 |
+|             2 |        175,843-176,841 |          74 |             134 |               23 |
+
+First tokens come after 0.1 to 0.5 seconds. The time together includes that wait. The
+short sampled requests of [Speed](#speed) get 211 tok/s one after the other, 366 two at
+a time and 603 four at a time, with the same replies.
 
 ## Pictures
 
@@ -274,6 +306,7 @@ its position.
 | `ZINC_PROMPT_CACHE_MB`  | System memory for conversations that have lost their slot; `0` keeps none        |
 | `ZINC_PROMPT_TURN_MS`   | How long a prompt is read before replies get a turn (300); 0 reads it to its end |
 | `ZINC_GLIMMER_AWAY=N`   | Fetch at least N matrices over PCIe, to try it out on any card                   |
+| `ZINC_GLIMMER_TEXT_MB`  | The slots share so much memory, and no matrix makes room, to try that out        |
 | `ZINC_MTP_ADAPT_LOG=1`  | Print each cycle's requests, drafts, accepted drafts and times                   |
 
 A request can turn drafts off for itself with `enable_mtp: false`. Requests
@@ -389,9 +422,10 @@ with the same bytes as Pillow gives.
 
 `rocm-dbg` compares the engine with itself: prompts in chunks of 1 to 256 tokens,
 beside other texts, trees, a conversation that goes back and forth, texts that take
-turns in too few slots, and replies with drafts and copies, sampled and greedy. It needs a file of at least 5,000 token ids
-separated by commas, and every line must end in `0 different`, with `ZINC_GLIMMER_AWAY=20`
-as well:
+turns in too few slots, replies that make way for others, and replies with drafts and
+copies, sampled and greedy. It needs a file of at least 5,000 token ids separated by
+commas, and every line must end in `0 different`, also with `ZINC_GLIMMER_AWAY=20` and
+with `ZINC_GLIMMER_TEXT_MB=800`, where three slots share memory for two:
 
 ```bash
 ZINC_DFLASH=dflash.gguf ./scripts/zig.sh build rocm-dbg -Dbackend=rocm \

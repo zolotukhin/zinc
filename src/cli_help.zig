@@ -62,7 +62,8 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\                           they share GPU memory for 262144, and what conversations
         \\                           need past that takes system memory
         \\                           (98304 split evenly with ZINC_KV_CACHE=f32)
-        \\                           Muse Glimmer 1.5 uses 4, which draft together, or 1 on a 16 GB card
+        \\                           Muse Glimmer 1.5 uses 4, which draft together and share
+        \\                           the memory of a 16 GB card
         \\                           Single-slot MTP needs --parallel 1
         \\
     else
@@ -209,7 +210,7 @@ test "context and slot defaults match the models each backend runs" {
     try std.testing.expect(contains(rocm, "(Gemma 4 31B with Q8 K/V: 253952 on a 32 GB card)\n"));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), catalog.nativeDefaultContext(catalog.find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
-    try std.testing.expect(contains(rocm, "Muse Glimmer 1.5 uses 4, which draft together, or 1 on a 16 GB card\n"));
+    try std.testing.expect(contains(rocm, "Muse Glimmer 1.5 uses 4, which draft together and share\n"));
     try std.testing.expect(contains(rocm, "Request slots (default: 4, or as many as fit); supported\n"));
     try std.testing.expect(contains(rocm, "Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 and\n"));
     try std.testing.expect(contains(rocm, "Gemma 4 31B use one past 131072 tokens unless given more,\n"));

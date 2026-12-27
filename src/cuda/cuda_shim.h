@@ -81,6 +81,10 @@ int      rocm_map_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t size, void
 // Free the memory of every rocm_map_pages from byte `at` on and before byte
 // `end`, once all launches are done. Later ones may map other memory there.
 void     rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end);
+// The same for several ranges, which wait for the device and flush its
+// translations only once.
+typedef struct RocmRange { CudaBuf* buf; size_t at, end; } RocmRange;
+void     rocm_unmap_ranges(CudaCtx* ctx, const RocmRange* ranges, uint32_t n);
 // ROCm only. HIP's stream and hipBLAS open when something needs them, and hold
 // 294 MiB of the card then. rocm_open does it at once, so that cuda_free_memory
 // is what a model can have. rocm_open_small, before anything else runs, is for a

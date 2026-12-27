@@ -76,6 +76,8 @@ struct CudaBuf {
     int reserved;
     Pages* pages;
     uint32_t n_pages, cap_pages;
+    // Behind those: unmapped, but not free yet (rocm_unmap_ranges).
+    uint32_t n_leaving;
 };
 
 struct CudaPipe {
@@ -564,30 +566,46 @@ static int flush_translations(void) {
     return 1;
 }
 
-void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end) {
-    if (!buf || (ctx && !hip_ok(hipSetDevice(ctx->device), "hipSetDevice"))) return;
+void rocm_unmap_ranges(CudaCtx* ctx, const RocmRange* ranges, uint32_t n) {
+    if (ctx && !hip_ok(hipSetDevice(ctx->device), "hipSetDevice")) return;
     direct_idle();
     // As hipFree does, and hipMemUnmap does not.
     hip_ok(hipDeviceSynchronize(), "hipDeviceSynchronize");
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < buf->n_pages; i++) {
-        const Pages part = buf->pages[i];
-        if (part.at >= at && part.at < end) {
-            hip_ok(hipMemUnmap((char*)buf->dptr + part.at, part.size), "hipMemUnmap");
-            continue;
+    int any = 0;
+    for (uint32_t r = 0; r < n; r++) {
+        CudaBuf* buf = ranges[r].buf;
+        if (!buf) continue;
+        uint32_t kept = 0;
+        for (uint32_t i = 0; i < buf->n_pages; i++) {
+            const Pages part = buf->pages[i];
+            if (part.at >= ranges[r].at && part.at < ranges[r].end) {
+                hip_ok(hipMemUnmap((char*)buf->dptr + part.at, part.size), "hipMemUnmap");
+                continue;
+            }
+            // Swapped, not overwritten: the unmapped ones gather behind the kept ones, and in
+            // front of those that an earlier range of the same buffer has left there.
+            buf->pages[i] = buf->pages[kept];
+            buf->pages[kept++] = part;
         }
-        buf->pages[i] = buf->pages[kept]; // the unmapped ones gather at the end
-        buf->pages[kept++] = part;
+        buf->n_leaving += buf->n_pages - kept;
+        any |= kept < buf->n_pages;
+        buf->n_pages = kept;
     }
-    const uint32_t unmapped = buf->n_pages;
-    buf->n_pages = kept;
-    if (kept == unmapped) return;
-    if (!flush_translations()) {
-        // The memory stays allocated: nobody else may get it now.
-        if (ctx) ctx->execution_failed = 1;
-        return;
+    if (!any) return;
+    const int flushed = flush_translations();
+    // Without that the memory stays allocated: nobody else may get it now.
+    if (!flushed && ctx) ctx->execution_failed = 1;
+    for (uint32_t r = 0; r < n; r++) {
+        CudaBuf* buf = ranges[r].buf;
+        if (!buf) continue;
+        for (uint32_t i = 0; flushed && i < buf->n_leaving; i++) hip_ok(hipMemRelease(buf->pages[buf->n_pages + i].memory), "hipMemRelease");
+        buf->n_leaving = 0;
     }
-    for (uint32_t i = kept; i < unmapped; i++) hip_ok(hipMemRelease(buf->pages[i].memory), "hipMemRelease");
+}
+
+void rocm_unmap_pages(CudaCtx* ctx, CudaBuf* buf, size_t at, size_t end) {
+    const RocmRange range = {buf, at, end};
+    rocm_unmap_ranges(ctx, &range, 1);
 }
 
 int cuda_copy_mmap(CudaCtx* ctx, CudaBuf* buf, const void* host_ptr, size_t size) {

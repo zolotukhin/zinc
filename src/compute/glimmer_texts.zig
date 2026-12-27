@@ -160,7 +160,8 @@ pub fn Texts(comptime Device: type) type {
                     if (text == null and start.restore and entry.held.prompt_end == null) try self.restoreCopy(here);
                     self.setAside(here);
                 } else if (text != null) store.forgetCurrent(here);
-                if (text) |t| self.bringBack(here, t, prompt.len);
+                // Of a text that is this conversation's alone, the rest is of no more use.
+                if (text) |t| self.bringBack(here, t, if (t.shared) @intCast(t.tokens.len) else found.at, prompt.len);
                 start = entry.held.startOf(prompt);
             };
             if (start.restore) try self.restoreCopy(here);
@@ -234,6 +235,37 @@ pub fn Texts(comptime Device: type) type {
         /// the slot's cache.
         pub fn rowsAside(self: *const Self, slot: u32) u32 {
             return if (self.store) |*store| store.deviceRowsOf(slot) else 0;
+        }
+
+        /// The slot's caches are about to lose their memory: its text is set aside
+        /// with every row, and so are those whose rows are still there.
+        pub fn leave(self: *Self, device: Device, slot: u32) void {
+            const entry = &self.slots[slot];
+            if (self.store) |*store| {
+                const here = Slot{ .device = device, .slot = slot };
+                if (self.reuse and entry.held.asked >= worth_keeping) self.setAside(here) else store.forgetCurrent(here);
+                self.saveRows(device, slot, 0, std.math.maxInt(u32));
+            }
+            if (entry.copy) |*copy| copy.deinit(.{ .device = device, .slot = slot });
+            entry.copy = null;
+            entry.held.forget();
+            entry.own = 0;
+            entry.parting = 0;
+        }
+
+        /// The reply in the slot goes on later, from a prompt with all there is of
+        /// it. Its conversation's next turn will go on from the end of the prompt
+        /// it had, so that is kept as well.
+        pub fn putOff(self: *Self, device: Device, slot: u32) void {
+            if (!self.reuse) return;
+            const text = &self.slots[slot].held;
+            if (self.store) |*store| if (text.asked >= worth_keeping) {
+                const here = Slot{ .device = device, .slot = slot };
+                if (self.endOfPrompt(here)) |part|
+                    store.addShared(here, text.tokens.items[0..part.rings.good], part) catch {}
+                else |_| {}
+            };
+            text.prompted(@intCast(text.tokens.items.len));
         }
 
         /// After a pass that failed, nobody knows what the slots' caches hold.
@@ -323,15 +355,14 @@ pub fn Texts(comptime Device: type) type {
             return .{ .memory = copy, .size = size, .first = first, .count = count, .rings = self.slots[here.slot].held.rings.part(first * plan.block, end) };
         }
 
-        /// Make a text set aside the slot's own, for a prompt of `rows` tokens. If
-        /// that fails, the slot has none.
-        fn bringBack(self: *Self, here: Slot, text: *Store.Prompt, rows: usize) void {
+        /// Make the first `n` tokens of a text set aside the slot's own, for a
+        /// prompt of `rows` tokens. If that fails, the slot has none.
+        fn bringBack(self: *Self, here: Slot, text: *Store.Prompt, n: u32, rows: usize) void {
             const store = &self.store.?;
             var timer: ?host_io.Timer = host_io.Timer.start() catch null;
-            const n = text.tokens.len;
-            const from_host = if (text.cache == here.slot) text.rows.count else n;
+            const from_host = if (text.cache == here.slot) @min(text.rows.count, n) else n;
             self.slots[here.slot].held.forget();
-            const ok = if (self.load(here, text, @intCast(@max(n, rows)))) true else |err| failed: {
+            const ok = if (self.load(here, text, n, @intCast(@max(n, rows)))) true else |err| failed: {
                 log.warn("A text set aside did not come back ({s}); reading it again", .{@errorName(err)});
                 break :failed false;
             };
@@ -340,16 +371,19 @@ pub fn Texts(comptime Device: type) type {
             log.info("Prompt cache: {d} tokens are back, {d} of them from system memory, in {d:.1} ms", .{ n, from_host, milliseconds(&timer) });
         }
 
-        fn load(self: *Self, here: Slot, text: *Store.Prompt, rows: u32) !void {
+        fn load(self: *Self, here: Slot, text: *Store.Prompt, n: u32, rows: u32) !void {
             const own = &self.slots[here.slot].held;
             try own.tokens.ensureTotalCapacity(self.allocator, rows);
+            // The slot whose cache has rows of `text` may be the one that makes room.
+            try self.store.?.leaveHome(here, text, n);
             // It leaves the rows of `text` that only this cache holds.
             try here.device.makeRoom(here.slot, rows);
-            try self.store.?.bringBack(here, text);
+            try self.store.?.bringFirst(here, text, n);
             const part = &text.state;
             try here.device.moveRings(here.slot, &part.memory, part.first, part.count, .restore);
-            own.tokens.appendSliceAssumeCapacity(text.tokens);
+            own.tokens.appendSliceAssumeCapacity(text.tokens[0..n]);
             own.rings = part.rings;
+            own.cut(n);
         }
     };
 }
@@ -373,6 +407,8 @@ const TestCaches = struct {
     rings: [n_slots][held_text.ring]Row = @splat(@splat(.{})),
     /// Rows that have memory. Others lose what they hold.
     mapped: [n_slots]u32 = @splat(0),
+    /// How many a text that came back needed memory for.
+    asked: u32 = 0,
     /// Whether rows that texts set aside need keep theirs.
     spares: bool = false,
     /// System memory there is, in bytes.
@@ -412,6 +448,7 @@ const TestDevice = struct {
         return plan.block * row_bytes;
     }
     pub fn makeRoom(self: TestDevice, slot: u32, rows: u32) !void {
+        self.caches.asked = rows;
         self.caches.map(slot, rows);
     }
     pub fn moveRows(self: TestDevice, slot: u32, memory: *const Memory, first: u32, count: u32, direction: Direction) !void {
@@ -514,6 +551,27 @@ const TestServer = struct {
         return start;
     }
 
+    /// The reply in a slot makes way for others and goes on later, when it has
+    /// lost its memory or not. How many of its tokens run again?
+    fn putOff(self: *TestServer, slot: u32, leaves: bool) !usize {
+        const caches = self.caches;
+        const device = TestDevice{ .caches = caches };
+        const held = caches.texts.held(slot).tokens.items;
+        const text = try std.testing.allocator.alloc(u32, held.len + 1);
+        defer std.testing.allocator.free(text);
+        @memcpy(text[0..held.len], held);
+        // The last token has come out of a pass, but not gone into one.
+        text[held.len] = 7;
+        caches.texts.putOff(device, slot);
+        if (leaves) {
+            caches.texts.leave(device, slot);
+            try std.testing.expectEqual(@as(u32, 0), caches.texts.rowsAside(slot));
+            caches.map(slot, 0);
+            @memset(&caches.rings[slot], .{ .pos = 9, .hash = 9 });
+        }
+        return text.len - 1 - try self.read(slot, text, text.len);
+    }
+
     /// A reply of `n` tokens, with drafts among them that turn out wrong.
     fn reply(self: *TestServer, slot: u32, n: usize) !void {
         const random = self.prng.random();
@@ -556,6 +614,42 @@ test "a conversation goes on where it was after another request, however long it
         try server.reply(0, 40);
         try std.testing.expectEqual(@as(u32, 1499), try server.read(0, title, long.len));
         try std.testing.expectEqual(@as(u32, 18_000), try server.read(0, long, long.len));
+    }
+}
+
+test "a reply that makes way goes on where it was, and so does its conversation" {
+    const a = std.testing.allocator;
+    const long = try testText(a, 20_000, 3);
+    defer a.free(long);
+    for ([_]bool{ false, true }) |leaves| for ([_]usize{ 300, 6000 }) |reply| {
+        var server = try TestServer.init(1 << 30);
+        defer server.deinit() catch unreachable;
+        _ = try server.read(0, long[0..15_000], long.len);
+        for (0..2) |_| {
+            try server.reply(0, reply);
+            try std.testing.expectEqual(@as(usize, 0), try server.putOff(0, leaves));
+        }
+        try server.reply(0, 3000);
+        try std.testing.expectEqual(@as(u32, 15_000), try server.read(1, long, long.len));
+    };
+}
+
+test "a text comes back only as far as the next prompt has it" {
+    const a = std.testing.allocator;
+    const long = try testText(a, 5000, 3);
+    defer a.free(long);
+    const other = try testText(a, 3000, 4);
+    defer a.free(other);
+    for (0..2) |i| {
+        const slot: u32 = @intCast(i);
+        var server = try TestServer.init(1 << 30);
+        defer server.deinit() catch unreachable;
+        _ = try server.read(0, long[0..4000], long.len);
+        try server.reply(0, 6000);
+        _ = try server.read(0, other, other.len);
+        // The reply of 6,000 tokens is not in it, and needs no memory.
+        try std.testing.expectEqual(@as(u32, 4000), try server.read(slot, long[0..4050], long.len));
+        try std.testing.expectEqual(@as(u32, 4050), server.caches.asked);
     }
 }
 
@@ -677,6 +771,10 @@ test "whatever takes turns, however little memory there is, no row of another te
             reused += try server.read(slot, talk.items, most);
             total += talk.items.len;
             try server.reply(slot, random.uintLessThan(usize, if (random.uintLessThan(u32, 3) == 0) 4000 else 200));
+            if (random.uintLessThan(u32, 4) == 0) {
+                _ = try server.putOff(slot, random.boolean());
+                try server.reply(slot, random.uintLessThan(usize, 200));
+            }
             // Its next turn may have the reply.
             if (random.boolean()) {
                 const tokens = server.caches.texts.held(slot).tokens.items;
