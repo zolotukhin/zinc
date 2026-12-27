@@ -7891,7 +7891,8 @@ pub const ForwardCuda = struct {
             return;
         }
         const tokens = if (self.q4_slots) |s| s.ctx else self.max_ctx;
-        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, tokens, self.n_slots) catch |err| {
+        // A one-shot run has no request slots, and drafts for its one text.
+        self.dflash = qwen4_dflash.Drafter.init(self.allocator, self.ctx, path, self.d.vocab, tokens, @max(self.n_slots, 1)) catch |err| {
             log.warn("Block drafter not loaded: {s}", .{@errorName(err)});
             return;
         };
