@@ -810,6 +810,39 @@ lowest of those, and the same tables are ready in 6 us.
 `tools/validate_rocm_expert_cache.c` compares every table with a plain model on the CPU
 after each of 1,200 random passes, and the copies byte by byte.
 
+## Where a 16 GB card's memory goes (built)
+
+Every expert that the card has room for is one that no pass copies. A replay of recorded
+tokens says what that is worth. With eight texts at once a token copies 15.9 experts when
+the card holds 5,200, 12.3 at 5,600, 9.3 at 6,000 and 7.0 at 6,400. One text alone goes
+from 4.9 at 6,400 to 3.2 at 7,000.
+
+The driver rounds every allocation up to 2 MiB. For a card with half of the model in
+system memory that adds up:
+
+- Qwen4's 444 weights that stay on the card have 2,052 MiB and took 2,497. They now
+  share one allocation, as Inkling's do.
+- The 40 exact BF16 copies of the routers have 1 MiB each and took 2.
+- The recurrent rings of eight request slots have 173 MiB and took 240.
+
+Two buffers were there twice or not needed there at all. The rows of a split attention
+launch are the same for request slots and for a single sequence. And each slot's
+checkpoint of the recurrent state, 63 MiB, is written and read once a prompt, in 2 ms. It
+lies in system memory now.
+
+48 replies at temperature 0.7 on the RX 9070 XT, every word the same as before:
+
+| Requests at once | Experts on the card | Tokens per second |
+| ---------------- | ------------------- | ----------------- |
+| 1                | 6,464 → 6,688       | 304.3 → 309.6     |
+| 2                | 6,432 → 6,752       | 311.0 → 323.1     |
+| 4                | 6,176 → 6,624       | 322.5 → 348.4     |
+| 8                | 5,760 → 6,336       | 282.9 → 325.6     |
+
+What is left besides the experts: 740 MiB of scratch for prompt chunks of 2,048 tokens,
+the output head's copy (270 MiB), the drafter (144 MiB and 20 a slot), and 88 MiB for
+each conversation, because every layer's K/V cache starts with 2 MiB.
+
 ## Two to six requests draft in one pass (built)
 
 This is how the MTP block drafts for several slots. Since then the [block

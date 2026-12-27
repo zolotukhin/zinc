@@ -154,7 +154,7 @@ after a switch. Check it before configuring a client.
 ### Qwen4 on 16 GB
 
 This needs 0.6.0 or newer. All 10,240 routed experts sit in pinned
-system memory, and the card keeps the ones used last or often, about 6,400 of them
+system memory, and the card keeps the ones used last or often, about 6,700 of them
 after loading. An expert that is not on the card is copied over PCIe before its layer
 runs, so replies are the same wherever the experts sit.
 
@@ -167,7 +167,7 @@ runs, so replies are the same wherever the experts sit.
   builds after 0.6.0 (393,216 in 0.6.0). K/V memory is taken from the cached
   experts as a conversation grows, so the long default costs a short chat
   nothing. Past 262,144 tokens a conversation takes system memory instead, up to
-  8.4 GiB for the whole window, and about 4,200 experts stay on the card. With
+  8.4 GiB for the whole window, and about 4,400 experts stay on the card. With
   less system memory available the server starts with a shorter context and logs
   it.
 - **Drafting.** The block drafter drafts here too, where 0.6.0 used the MTP
@@ -179,8 +179,8 @@ runs, so replies are the same wherever the experts sit.
   262,144 tokens, or what `-c` says, [as on a larger card](#qwen4-35b-a3b). The
   conversations share GPU memory for 262,144 tokens and take it from the cached
   experts as they grow. Requests also evict each other's experts, so more of them
-  gain less than on a larger card: the mix above decodes at 251 tok/s one request at
-  a time, 311 two at a time, 323 with four and 283 with eight. In 0.6.0 the slots
+  gain less than on a larger card: the mix above decodes at 257 tok/s one request at
+  a time, 323 two at a time, 348 with four and 326 with eight. In 0.6.0 the slots
   took all of that memory at the start, and requests finished sooner one after
   another.
 - **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it
