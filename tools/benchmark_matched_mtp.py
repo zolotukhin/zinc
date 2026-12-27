@@ -97,10 +97,11 @@ def treatments(engines, modes, round_index):
 
 def kv_format(startup, model, switches, context, paired=False):
     """The K/V format ZINC logs, which must be the one the run asks for, if any.
-    Inkling's engine and Muse's two ROCm engines log none. Theirs is fixed, but
-    Muse's default engine takes 8-bit blocks for a long context on a small card."""
-    packed = switches.get("ZINC_GLIMMER_PACKED") == "1"
-    if packed and "packed 4-bit weights" not in startup:
+    Inkling's engine logs none, and neither do Muse's ordinary engine and, up to
+    0.6.0, its packed one. Theirs is fixed, but Muse's ordinary engine takes 8-bit
+    blocks for a long context on a small card."""
+    packed = "packed 4-bit weights" in startup
+    if switches.get("ZINC_GLIMMER_PACKED") == "1" and not packed:
         raise ValueError("ZINC did not use the packed engine")
     logged = re.search(r"KV cache: [^\n]*?\b(f32|f16|q8)\b", startup)
     if not logged and model == "inkling-2-mini-q4-0":

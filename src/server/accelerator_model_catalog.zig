@@ -410,7 +410,7 @@ test "a native switch to Qwen4 uses its own 1M default context" {
     const entry = inventory.find(qwen4.id).?;
     try std.testing.expectEqual(@as(?u32, 1048576), entry.preferred_context_length);
     try std.testing.expect(entry.fits_current_gpu and entry.supported_on_current_gpu);
-    try std.testing.expectEqual(@as(?u32, 262144), inventory.find(other.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 524288), inventory.find(other.id).?.preferred_context_length);
     // CUDA keeps its 2,048-token default (`nativeDefaultContextFor`).
     var cuda = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = "nvidia-cuda", .backend = .cuda }, false);
     defer cuda.deinit();
@@ -436,7 +436,7 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     defer inventory.deinit();
     // The reduced-memory path's tested 12,288 tokens win over Qwen 3.8's
     // 262,144-token default on a 16 GB board.
-    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 12288, 262144 }) |id, context| {
+    for ([_][]const u8{ qwen.id, muse.id }, [_]u32{ 12288, 524288 }) |id, context| {
         const entry = inventory.find(id).?;
         try std.testing.expectEqual(@as(?u32, context), entry.preferred_context_length);
         try std.testing.expect(entry.fits_current_gpu);
@@ -445,7 +445,7 @@ test "the ROCm inventory advertises the tested context and fit independently of 
     var full = try Inventory.collect(allocator, path, .{ .bytes = 32 * 1024 * 1024 * 1024, .profile = "amd-rdna4-32gb", .backend = .rocm }, false);
     defer full.deinit();
     try std.testing.expectEqual(@as(?u32, 262144), full.find(qwen.id).?.preferred_context_length);
-    try std.testing.expectEqual(@as(?u32, 262144), full.find(muse.id).?.preferred_context_length);
+    try std.testing.expectEqual(@as(?u32, 524288), full.find(muse.id).?.preferred_context_length);
     var vulkan = try Inventory.collect(allocator, path, .{ .bytes = board.bytes, .profile = board.profile, .backend = .vulkan }, false);
     defer vulkan.deinit();
     try std.testing.expectEqual(@as(?u32, null), vulkan.find(qwen.id).?.preferred_context_length);

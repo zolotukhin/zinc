@@ -205,15 +205,14 @@ pub const entries = [_]CatalogEntry{
         // 16 GB profile was qualified at.
         .default_context_length = 2048,
         // What each of four request slots gets on a 32 GB card
-        // (forward_glimmer.zig): three codes were recalled from a
-        // 255,955-token prompt. The ordinary engine, which 1.0 files take,
+        // (forward_glimmer.zig). The ordinary engine, which 1.0 files take,
         // starts with 131,072 (main.zig ordinaryContext).
-        .rocm_context_length = 262144,
+        .rocm_context_length = 524288,
         // One slot on an RX 9070 XT, where matrices move to host memory as the
-        // text grows (glimmer_memory.zig): three codes recalled from 255,856
-        // tokens on 2026-12-26. The ordinary engine starts with 114,688 there,
+        // text grows (glimmer_memory.zig): three codes recalled from 447,194
+        // tokens on 2026-12-27. The ordinary engine starts with 114,688 there,
         // of which it was measured with 101,856, in Q8 (main.zig ordinaryContext).
-        .rocm_16gb_context_length = 262144,
+        .rocm_16gb_context_length = 524288,
         .recommended_for_chat = true,
         .thinking_stable = true,
         .status = .supported,
@@ -1000,7 +999,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     const muse = find("muse-glimmer-30b-q4k-m").?.*;
     const small = find("qwen35-9b-q4k-m").?.*;
     const qwen4 = find("qwen4-35b-a3b-q4k-m").?.*;
-    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 12288, 262144, 1048576 }) |entry, context| {
+    for ([_]CatalogEntry{ qwen, muse, qwen4 }, [_]u32{ 12288, 524288, 1048576 }) |entry, context| {
         try std.testing.expect(supportsProfileForBackend(entry, "amd-rdna4-16gb", .rocm));
         try std.testing.expect(!supportsProfileForBackend(entry, "amd-rdna4-16gb", .vulkan));
         try std.testing.expectEqual(@as(?u32, context), rocm16GbContext(entry, "amd-rdna4-16gb", .rocm));
@@ -1008,7 +1007,7 @@ test "16 GB qualification is scoped to ROCm and the tested checkpoints" {
     }
     try std.testing.expect(rocm16GbContext(small, "amd-rdna4-16gb", .rocm) == null);
     // An installed Glimmer 1.0 is 1 GiB larger than 1.5: no room for its context.
-    try std.testing.expectEqual(@as(?u32, 262144), rocm16GbFileContext(muse, muse.size_bytes));
+    try std.testing.expectEqual(@as(?u32, 524288), rocm16GbFileContext(muse, muse.size_bytes));
     try std.testing.expectEqual(@as(?u32, 2048), rocm16GbFileContext(muse, 16_756_683_904));
     // Qwen4's experts and K/V rows share what is left of the card.
     try std.testing.expectEqual(@as(?u32, 1048576), rocm16GbFileContext(qwen4, qwen4.size_bytes + 1));
@@ -1095,7 +1094,7 @@ test "native default contexts are ROCm-only and multiples of 4,096 tokens" {
     // 1.5 what each of four slots gets: it is trained for 1,048,576.
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-31b-q4k-m").?.*, .rocm));
     try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("gemma4-26b-a4b-q4k-m").?.*, .rocm));
-    try std.testing.expectEqual(@as(?u32, 262144), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));
+    try std.testing.expectEqual(@as(?u32, 524288), nativeDefaultContext(find("muse-glimmer-30b-q4k-m").?.*, .rocm));
 }
 
 test "qwen3.6 family reuses qwen35 gguf architecture mapping" {

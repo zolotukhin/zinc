@@ -157,7 +157,7 @@ pub const Drafter = struct {
     text: Buffer = none,
     text_x: Input = .{},
     /// K/V blocks, [layer][slot][K/V head][block].
-    cache: Buffer = none,
+    cache: engine.Cache = .{},
 
     ids: Buffer = none,
     places: Buffer = none,
@@ -199,7 +199,7 @@ pub const Drafter = struct {
         for (&self.tap) |*b| buffer.freeBuffer(b);
         inline for (@typeInfo(Drafter).@"struct".field_names) |field| switch (@FieldType(Drafter, field)) {
             Buffer => buffer.freeBuffer(&@field(self, field)),
-            Input => @field(self, field).deinit(),
+            Input, engine.Cache => @field(self, field).deinit(),
             else => {},
         };
         for (&self.pipes) |*p| pipeline.freePipeline(p);
@@ -364,7 +364,7 @@ pub const Drafter = struct {
         self.text_in = try Input.init(ctx, n_layers * width, plan.max_rows);
         self.text = try buffer.createBuffer(ctx, tap_bytes);
         self.text_x = try Input.init(ctx, width, plan.max_rows);
-        self.cache = try buffer.createBuffer(ctx, @as(usize, n_layers) * self.slots * kv_heads * (ring / plan.block) * engine.block_bytes);
+        self.cache = try .init(ctx, @as(usize, n_layers) * self.slots * kv_heads * (ring / plan.block), false);
         self.ids = try buffer.createBuffer(ctx, rows * 4);
         self.places = try buffer.createBuffer(ctx, rows * @sizeOf(plan.Kept));
         self.h = try buffer.createBuffer(ctx, rows * width * f4);
@@ -373,14 +373,14 @@ pub const Drafter = struct {
         self.dyn = try buffer.createBuffer(ctx, rows * mix_rows * f4);
         self.xq = try Input.init(ctx, width, rows);
         self.queries = try buffer.createBuffer(ctx, max_texts * heads * 4096);
-        self.own = try buffer.createBuffer(ctx, max_texts * kv_heads * engine.block_bytes);
+        self.own = try buffer.createBuffer(ctx, max_texts * kv_heads * (engine.block_bytes + engine.scale_bytes));
         self.best = try buffer.createBuffer(ctx, rows * self.headBlocks() * head_best * 8);
         self.selected = try buffer.createBuffer(ctx, rows * rank * f4);
         self.proposals = try buffer.createBuffer(ctx, max_texts * @sizeOf(tree.Proposal));
         std.debug.assert(self.shared.partials.size >= max_texts * heads * parts * partial_bytes);
-        // Attention multiplies the positions it hides by zero, so they must hold numbers.
+        // Attention multiplies the positions it hides by zero, so their scales must be numbers.
         var cmd = try command.beginCommand(ctx);
-        for ([_]*const Buffer{ &self.cache, &self.own }) |b|
+        for ([_]*const Buffer{ &self.cache.scales, &self.own }) |b|
             self.launchAlone(&cmd, .glimmer_clear, .{ @intCast(std.math.divCeil(usize, b.size, 65536) catch unreachable), 1, 1 }, 256, &.{b}, @as(u64, b.size));
         try engine.finishCommand(&cmd);
     }
@@ -463,7 +463,7 @@ pub const Drafter = struct {
             self.mix(cmd, &l.attn_base, rows, t.count);
             self.fronts(cmd, &self.xq, &self.places, rows, layer);
             chain.expect(&l.out);
-            self.launch(cmd, .glimmer_draft_attention, .{ n, kv_heads * parts, 1 }, 128, &.{ &self.queries, &self.own, &self.cache, &self.places, s.partials }, DraftAttentionPush{ .layer = layer, .slots = self.slots });
+            self.launch(cmd, .glimmer_draft_attention, .{ n, kv_heads * parts, 1 }, 128, &.{ &self.queries, &self.own, &self.cache.blocks, &self.cache.scales, &self.places, s.partials }, DraftAttentionPush{ .layer = layer, .slots = self.slots });
             self.launch(cmd, .glimmer_draft_finish, .{ n, heads / 2, 1 }, 512, &.{ s.partials, &s.x_out.values, &s.x_out.scales }, t.count);
             self.product(cmd, &l.out, s.x_out, &self.y, .{ .columns = heads * head_dim, .to = width, .rows = rows });
             chain.expect(&l.ffn_mix);
@@ -503,7 +503,7 @@ pub const Drafter = struct {
     }
 
     /// Bytes of a slot's rings in one layer. `cache` has them by layer, slot and head.
-    pub const ring_bytes = ring_heads * (ring / plan.block) * engine.block_bytes;
+    pub const ring_bytes = ring_heads * (ring / plan.block) * (engine.block_bytes + engine.scale_bytes);
     pub const ring_layers = n_layers;
     pub const ring_heads = kv_heads;
 
@@ -544,7 +544,7 @@ pub const Drafter = struct {
         const t = plan.tiles(rows);
         const text = layer == n_layers;
         self.launch(cmd, engine.wide(Kernel, "glimmer_draft_front", t.width), .{ t.count / t.width, if (text) n_layers * 2 * kv_heads else heads + 2 * kv_heads, 1 }, 256, &.{
-            &self.front, &x.values, &x.scales, places, &self.q_norms, &self.k_norms, self.shared.fine, self.shared.coarse, &self.queries, &self.own, &self.cache,
+            &self.front, &x.values, &x.scales, places, &self.q_norms, &self.k_norms, self.shared.fine, self.shared.coarse, &self.queries, &self.own, &self.cache.blocks, &self.cache.scales,
         }, DraftFrontPush{
             .tiles = t.count,
             .rows = rows,

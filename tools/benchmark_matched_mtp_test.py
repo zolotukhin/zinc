@@ -66,7 +66,10 @@ class RunnerHelpersTest(unittest.TestCase):
         self.assertEqual(runner.kv_format("", "inkling-2-mini-q4-0", {}, 262144), "f16")
         self.assertEqual(runner.kv_format("", muse, {}, 2048), "f32")
         self.assertEqual(runner.kv_format("", muse, {"ZINC_KV_CACHE": "q8"}, 114688), "q8")
-        self.assertEqual(runner.kv_format("Muse Glimmer 1.5, packed 4-bit weights: 1 slot(s)", muse, packed, 262144), "f16")
+        line = "info(forward_glimmer): Muse Glimmer 1.5, packed 4-bit weights: 1 slot(s)\n"
+        for switches in (packed, {}):
+            self.assertEqual(runner.kv_format(line, muse, switches, 262144), "f16")
+            self.assertEqual(runner.kv_format(line + "info(forward_glimmer): KV cache: q8, 6760 bytes a token\n", muse, switches, 524288), "q8")
         with self.assertRaisesRegex(ValueError, "packed engine"):
             runner.kv_format("this file does not fit the packed engine; using the ordinary one", muse, packed, 262144)
         for startup, model, switches, context, paired, message in (

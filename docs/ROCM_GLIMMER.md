@@ -5,7 +5,7 @@ the 4-bit weights Meta trained and for Meta's block drafter. On an R9700, one
 request decodes at about 234 tok/s, where ZINC's ordinary engine reaches 34, eight
 at 818 in all instead of 54, and a prompt of 129,000 tokens is read in 51 seconds,
 where the ordinary engine needs four minutes for 104,000. The 16 GB RX 9070 XT
-runs it too, with the same context of 262,144 tokens
+runs it too, with the same context of 524,288 tokens
 ([On a 16 GB card](#on-a-16-gb-card)).
 
 It rounds differently from the ordinary engine, so a reply can have other words
@@ -32,34 +32,37 @@ runs, a token at a time, at 45 tok/s.
 Builds after 0.6.0 also install Meta's picture encoder (1.7 GB) as `vision.gguf`, for
 [pictures](#pictures). `ZINC_VISION_FILE` names its file for a model given with `-m`.
 
-The log then says `Block drafter loaded: trees of up to 63 drafts a cycle` and
-`Muse Glimmer 1.5, packed 4-bit weights: 4 slot(s) of 262144 tokens, 256 rows a
-pass`.
+The log then says `Block drafter loaded: trees of up to 63 drafts a cycle`,
+`Muse Glimmer 1.5, packed 4-bit weights: 4 slot(s) of 524288 tokens, 256 rows a
+pass` and `KV cache: q8, 6760 bytes a token`.
 
 ## Context and memory
 
-A slot takes 248 MB, and 13.3 KB for each token of context. Without `-c` every
-slot gets 262,144 tokens, or as many as fit; a `-c` that does not fit is refused
+A slot takes 126 MB, and 6.8 KB for each token of context. Without `-c` every
+slot gets 524,288 tokens, or as many as fit; a `-c` that does not fit is refused
 with the largest that does. The model was trained to 1,048,576. On a 32 GB card
 with nothing else running:
 
 | Options                   | Context of a slot | VRAM held             |
 | ------------------------- | ----------------- | --------------------- |
-| none (4 slots)            | 262,144           | 29.5 GiB              |
-| `--parallel 8`            | 176,128           | 17.4 GiB at the start |
-| `--parallel 1`            | 262,144           | 19.0 GiB              |
-| `--parallel 1 -c 1048576` | 1,048,576         | 28.8 GiB              |
-| `--parallel 8 -c 16384`   | 16,384            | 19.0 GiB              |
+| none (4 slots)            | 524,288           | 29.3 GiB              |
+| `--parallel 8`            | 360,448           | 16.9 GiB at the start |
+| `--parallel 1`            | 524,288           | 19.0 GiB              |
+| `--parallel 1 -c 1048576` | 1,048,576         | 22.3 GiB              |
+| `--parallel 8 -c 16384`   | 16,384            | 17.3 GiB              |
 
 Eight slots take memory as their texts grow. Together they hold more tokens than fit
-beside the weights, about 145,000 each, so past that, part of the weights moves to
+beside the weights, about 298,000 each, so past that, part of the weights moves to
 system memory, as [on a 16 GB card](#on-a-16-gb-card).
+
+0.6.0 took twice as much for a token and gave a slot 262,144 tokens
+([Accuracy](#accuracy)).
 
 A conversation's next prompt goes on from where the last one ended in its slot. A
 conversation that loses its slot to another request, such as a chat title, a
 subagent's task or a second chat, is set aside in system memory, and its next turn
-brings it back into any slot instead of reading it again: 13.3 KB for each token, and
-142 to 248 MB for the sliding windows at its end.
+brings it back into any slot instead of reading it again: 6.8 KB for each token, and
+72 to 126 MB for the sliding windows at its end.
 [Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns)
 has the times and how much memory this may take. What is set aside has those windows
 only at the end of the last prompt. After a reply of more than about 1,800 tokens, the
@@ -72,27 +75,27 @@ seconds at a time and makes way for their replies and for shorter prompts, as
 
 ## On a 16 GB card
 
-The weights, the drafter and a text of up to 81,920 tokens fit an RX 9070 XT
-together. A longer text takes the place of weights: one matrix after another moves to
-system memory, and in every pass the card fetches those over PCIe while it computes
-with the others. That changes no bit of a result.
+The weights, the drafter and a text of up to 172,032 tokens fit an RX 9070 XT
+together (81,920 in 0.6.0). A longer text takes the place of weights: one matrix after
+another moves to system memory, and in every pass the card fetches those over PCIe
+while it computes with the others. That changes no bit of a result.
 
 | Text in tokens | Prompt, tok/s | Reply, tok/s | Matrices fetched, of 52 |
 | -------------: | ------------: | -----------: | ----------------------: |
-|            168 |         3,163 |          193 |                       0 |
-|         14,655 |         3,708 |          185 |                       0 |
-|         39,787 |         3,413 |          208 |                       0 |
-|         77,817 |         3,028 |          170 |                       0 |
-|        107,425 |         2,835 |          162 |                       8 |
-|        130,828 |         2,674 |          168 |                      13 |
-|        231,685 |         2,128 |           62 |                      32 |
+|            168 |         3,364 |          194 |                       0 |
+|         14,535 |         3,752 |          202 |                       0 |
+|         35,764 |         3,500 |          186 |                       0 |
+|         68,813 |         3,156 |          165 |                       0 |
+|        114,155 |         2,802 |          192 |                       0 |
+|        206,118 |         2,344 |          135 |                       6 |
+|        334,903 |         1,875 |           80 |                      18 |
 
-Measured on 2026-12-26 with ROCm 10.2.0 over PCIe 4.0 x16, which brings 28.7 GB/s:
-one greedy request with the drafter, ZINC's documentation and source code as the text,
-and 500 tokens of a story that has nothing to do with it as the reply. A reply that
-quotes the text is faster, at up to 1,400 tok/s. The ordinary engine writes 34 tok/s on
-this card, with a context of 114,688 tokens. In other texts, of 15,000 to 255,856
-tokens, three planted codes were all recalled.
+Measured on 2026-12-27 with ROCm 10.2.0 over PCIe 4.0 x16, which brings 28.7 GB/s: one
+greedy request with the drafter, ZINC's documentation and source code as the text, and
+500 tokens of a story that has nothing to do with it as the reply. A reply that quotes
+the text is faster, at up to 1,400 tok/s. The ordinary engine writes 34 tok/s on this
+card, with a context of 114,688 tokens. In other texts, of 15,000 to 447,194 tokens,
+three planted codes were all recalled.
 
 - **PCIe.** Fetching a matrix takes 2.4 ms on this link, and a pass without any
   about 24 ms, so the first 9 or so arrive while the card computes anyway. A slower
@@ -101,14 +104,14 @@ tokens, three planted codes were all recalled.
   longest text would push out and for the vocabulary's tables. With less than 12 GB
   available the context ends where the weights would have to go.
 - **Other programs.** What a desktop holds of the card is left to it, and a quarter
-  more. With 1 GB in use, 4 matrices make room for a short text, which costs next to
-  nothing, and the context is 249,856 tokens. With 2.5 GB it is 36 matrices, a third
-  of the speed, and 86,016 tokens.
+  more. With 1 GB in use, 3 matrices make room for a short text, which costs nothing,
+  and the context is 516,096 tokens. With 2.5 GB it is 33 matrices, a third of the
+  speed, and 204,800 tokens.
 - **Several requests.** Without `--parallel` there is one slot, because every further
-  one takes 248 MB before its first token. `--parallel 3` gives three slots of 98,304
-  tokens; three short requests get 360 tok/s together.
+  one takes 126 MB before its first token. `--parallel 3` gives three slots of 212,992
+  tokens; three short requests get 466 tok/s together.
 
-`-c` takes up to 339,968 tokens for one slot.
+`-c` takes up to 688,128 tokens for one slot.
 
 ## Pictures
 
@@ -206,10 +209,10 @@ Mean KL divergence from the BF16 model, 1,023 positions a text, as
 
 | Text                 | Packed engine | Ordinary engine |
 | -------------------- | ------------- | --------------- |
-| Wikipedia, 3 texts   | 0.0484        | 0.0500          |
-| Code, 3 texts        | 0.0252        | 0.0255          |
-| Agent transcripts, 3 | 0.0266        | 0.0281          |
-| All nine             | 0.0334        | 0.0345          |
+| Wikipedia, 3 texts   | 0.0488        | 0.0500          |
+| Code, 3 texts        | 0.0255        | 0.0255          |
+| Agent transcripts, 3 | 0.0263        | 0.0281          |
+| All nine             | 0.0335        | 0.0345          |
 
 What differs from the ordinary engine:
 
@@ -223,7 +226,14 @@ What differs from the ordinary engine:
   values and does not round the head's input. Meta's reference takes one scale for
   a whole token. In a trial on three of the texts that gave 0.0400, 256 values gave
   0.0316, and activations that are not rounded 0.0301.
-- **Attention.** Keys, values and attention weights are 16-bit floats.
+- **Attention.** Queries, and the keys and values that the caches keep, are 8-bit
+  numbers with one scale for the 128 values of a row in a head. Attention weights
+  are 16-bit floats. 0.6.0 kept the rows in 16 bits as well, in twice the memory. Its
+  figure for all nine texts is 0.0334; position by position, the two differ by
+  0.0001 with a standard error of 0.0003. Over five of the texts, the new rows'
+  results are 0.0026 away from 0.6.0's own. Most of that is chance: a change of one
+  part in a million in its attention already moves them by 0.0022, because it takes
+  some activations over the edge between two of their 8-bit steps.
 
 Within the engine nothing depends on how the work is cut up: a token's result has
 the same bits whether its prompt was read in one piece or continued from an earlier
@@ -320,6 +330,18 @@ enough groups to keep every processor busy. For them one launch computes the spa
 by side and a second one adds them up. All of these give the same bits; `foldRows` in
 `src/compute/glimmer_rows.zig` has the limits.
 
+**Rows.** A key, a value and a query are 128 whole numbers from -127 to 127 and the
+scale they count in, so 16 positions of a key head take 4,096 bytes and 64 for the
+scales. Before that, keys and queries are turned by a Hadamard matrix (`spread`), so
+that every number is a sum of all 128 with signs. That makes their products 128 times as
+large and changes nothing else about them. The largest number of a row, which decides
+its scale, then stands out less from the others: the rounding error of the keys is a
+third smaller (4.2 instead of 6.5 parts in 100,000 of their energy), in the same time.
+Keys go through the 8-bit matrix instruction, which takes half as long as the 16-bit one
+and is exact. Values become 16-bit floats first. A value that is its scale times a small
+whole number would be rounded there if the scale had too many digits, so scales are
+rounded up to seven of them.
+
 **Trees.** The keys and values of a tree's rows stay in records of their own. The
 next pass first copies those of the accepted rows into the caches, and gives the
 drafter what it needs of them: the hidden rows that enter layers 2, 14, 26, 38
@@ -341,7 +363,7 @@ token. Where a prompt parts from another text after 1,024 tokens or more, the
 beginning that both have is kept for the next one that has it too.
 
 **Weights in system memory.** Where the caches do not fit beside the weights, the
-global layers' caches are only addresses at first, and get memory in steps of 4,096
+global layers' caches are only addresses at first, and get memory in steps of 8,192
 tokens as a text grows (`Pages` in `src/compute/glimmer_memory.zig`). When none is
 left, the second feed-forward matrices of evenly spread layers make room, 69 MB each
 (`Matrices`). Two of their places stay and take turns: while a pass reads one, the
@@ -378,4 +400,4 @@ ZINC_DFLASH=dflash.gguf ./scripts/zig.sh build rocm-dbg -Dbackend=rocm \
 
 For the arithmetic, score a text against reference logits with `ZINC_KL_BASE`
 ([codebase map](CODEBASE_MAP.md#gpu-operations)). Texts 1, 4 and 7 of the table
-above have 0.048199, 0.021217 and 0.019139; an exact change gives these digits again.
+above have 0.048731, 0.022137 and 0.019037; an exact change gives these digits again.

@@ -222,12 +222,12 @@ the one for your card.
 One report covers one model, whose file must match the catalog's checksum. Name
 a drafter that has a file of its own with `--env` and its absolute path:
 
-| Model id                 | Options to add                                                                                                                                |
-| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `qwen38-27b-q4k-m`       | None: the MTP head is in the model file.                                                                                                      |
-| `qwen4-35b-a3b-q4k-m`    | `--env ZINC_MTP_SIDECAR=<mtp.gguf>`, and `--env ZINC_DFLASH=<dflash.gguf>` as well for the block drafter.                                     |
-| `inkling-2-mini-q4-0`    | `--env ZINC_INKLING_DRAFT_MODEL=<dspark.gguf> --env ZINC_INKLING_DSPARK_DEFAULT=1`                                                            |
-| `muse-glimmer-30b-q4k-m` | `--modes off` for the default engine, or `--env ZINC_GLIMMER_PACKED=1 --env ZINC_DFLASH=<dflash.gguf>` for the [packed one](ROCM_GLIMMER.md). |
+| Model id                 | Options to add                                                                                                                             |
+| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `qwen38-27b-q4k-m`       | None: the MTP head is in the model file.                                                                                                   |
+| `qwen4-35b-a3b-q4k-m`    | `--env ZINC_MTP_SIDECAR=<mtp.gguf>`, and `--env ZINC_DFLASH=<dflash.gguf>` as well for the block drafter.                                  |
+| `inkling-2-mini-q4-0`    | `--env ZINC_INKLING_DRAFT_MODEL=<dspark.gguf> --env ZINC_INKLING_DSPARK_DEFAULT=1`                                                         |
+| `muse-glimmer-30b-q4k-m` | `--env ZINC_DFLASH=<dflash.gguf>` for its [own engine](ROCM_GLIMMER.md), or `--env ZINC_GLIMMER_PACKED=0 --modes off` for the ordinary one |
 
 The report lists every `--env` switch, and a file by its checksum and size. ZINC
 chooses the number of drafts itself unless `--drafts N` fixes it. Qwen4 can

@@ -23,8 +23,10 @@ const none = Buffer{ .handle = null, .size = 0 };
 pub const n_layers = 52;
 const kv_heads = 2;
 const pieces = n_layers / 4 * kv_heads;
-/// Bytes of 16 positions of a K/V head.
-const block_bytes = 8192;
+/// Bytes of a cache block, the keys and values of 16 positions of a K/V head,
+/// and of the scales of those, which have their memory from the start.
+pub const block_bytes = 4096;
+pub const scale_bytes = 64;
 
 /// Buffers for the matrices that are away: one is read while the other fills. A
 /// third would save a few more waits, but it takes the memory of a matrix.
@@ -196,9 +198,10 @@ pub const Pages = struct {
         return @intCast(std.mem.alignForward(usize, std.math.divCeil(u32, tokens, plan.block) catch unreachable, buffer.map_page / block_bytes));
     }
 
-    /// The largest context, in steps of 4,096 tokens, of which `slots` slots fill `bytes`.
+    /// The largest context, in steps of 8,192 tokens, of which `slots` slots fill
+    /// `bytes`, with the scales.
     pub fn mostTokens(bytes: u64, slots: u32, most: u32) u32 {
-        return @intCast(@min(most, bytes / slots / (pieces * step_bytes) * step));
+        return @intCast(@min(most, bytes / slots / (pieces * step_bytes / block_bytes * (block_bytes + scale_bytes)) * step));
     }
 
     /// Device memory of a slot's first `steps` steps, and of all that have some.
@@ -240,17 +243,6 @@ pub const Pages = struct {
             if (first < end) buffer.unmapRange(self.ctx, self.cache, first, end);
         }
         self.steps[slot] = steps;
-    }
-
-    /// Views of the pages of steps `from`..`steps` of a slot, for `use` to work on.
-    pub fn eachNew(self: *const Pages, slot: u32, from: u32, user: anytype, comptime use: anytype) !void {
-        for (from..self.steps[slot]) |at| for (0..pieces) |piece| {
-            const range = self.rangeOf(slot, piece, @intCast(at));
-            if (range.end == range.first) continue;
-            var view = try buffer.aliasBuffer(self.cache, range.first, range.end - range.first);
-            defer buffer.freeBuffer(&view);
-            use(user, &view);
-        };
     }
 };
 
@@ -303,11 +295,11 @@ test "every slot's pages are its own, and hold its context" {
         };
         try std.testing.expectEqual(slots * p.bytesOf(Pages.stepsFor(tokens)), end);
     };
-    // An RX 9070 XT: 1.1 GB beside all weights, and with what the matrices can free.
-    const beside = 1_100_000_000;
+    // An RX 9070 XT: 1.2 GB beside all weights, and with what the matrices can free.
+    const beside = 1_200_000_000;
     const most = beside + (n_layers - places) * 68_530_176;
-    try std.testing.expectEqual(@as(u32, 81_920), Pages.mostTokens(beside, 1, 262_144));
+    try std.testing.expectEqual(@as(u32, 172_032), Pages.mostTokens(beside, 1, 262_144));
     try std.testing.expectEqual(@as(u32, 262_144), Pages.mostTokens(most, 1, 262_144));
-    try std.testing.expectEqual(@as(u32, 339_968), Pages.mostTokens(most, 1, 1 << 20));
-    try std.testing.expectEqual(@as(u32, 167_936), Pages.mostTokens(most, 2, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 679_936), Pages.mostTokens(most, 1, 1 << 20));
+    try std.testing.expectEqual(@as(u32, 335_872), Pages.mostTokens(most, 2, 1 << 20));
 }
