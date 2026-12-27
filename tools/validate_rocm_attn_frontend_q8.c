@@ -32,7 +32,7 @@ typedef struct { unsigned head_dim, n_head; } DeintPush;
 typedef struct { unsigned head_dim, n_head, T; } DeintBatchPush;
 typedef struct { unsigned kv_dim, dst_offset; } KvWritePush;
 typedef struct { unsigned kv_dim, dst_base, T; } KvWriteBatchPush;
-typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position; } FusedPush;
+typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position, shift; } FusedPush;
 enum { Q8_BLOCK = 36 }; // ZincKvQ8: float scale, 32 signed bytes
 static const float EPS = 1e-6f;
 
@@ -158,7 +158,7 @@ static void record_reference(CudaCmd *cmd, Side *sd, Bufs *b, const Case *c) {
 
 static void record_fused(CudaCmd *cmd, Side *sd, Bufs *b, const Case *c) {
     const Shape s = c->s;
-    FusedPush p = {s.hd, EPS, s.rope_dim, s.n_head, s.n_kv, c->pos};
+    FusedPush p = {s.hd, EPS, s.rope_dim, s.n_head, s.n_kv, c->pos, 0};
     unsigned g[] = {s.n_head + 2 * s.n_kv, c->T, 1}, blk[] = {256, 1, 1};
     CudaBuf *a[] = {b->qfull, b->k, b->v, b->wq, b->wk, b->inv, b->q, b->gate, b->kc, b->vc};
     cuda_dispatch(cmd, sd->fused, g, blk, a, 10, &p, sizeof p, s.hd * 4);

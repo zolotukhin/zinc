@@ -195,7 +195,9 @@ The Vulkan/Metal route/model-manager layer and native ROCm/CUDA transport have
 | Early launches of a Glimmer pass    | `src/compute/launch_chain.zig`; `Launcher` in `forward_glimmer.zig`, `take_turn` and `feed_forward` in `glimmer.cu`    |
 | Glimmer weights in system memory    | `src/compute/glimmer_memory.zig`; `rocm_fill` in `src/rocm/rocm_direct.h`, `rocm_open_small` in `rocm_shim.c`          |
 | Glimmer's picture encoder (ROCm)    | `src/compute/glimmer_vision.zig`, `src/shaders/cuda/glimmer_vision.cu`                                                 |
+| Qwen4's picture encoder (ROCm)      | `src/compute/qwen4_vision.zig`, `src/shaders/cuda/qwen4_vision.cu`                                                     |
 | Pictures in requests and prompts    | `src/server/request_pictures.zig` (one entry a model), `src/compute/prompt_pictures.zig`, `src/image/`                 |
+| Pictures in a Qwen4 prompt (ROCm)   | `src/compute/qwen4_pictures.zig` (rows, tables), `picture_positions.zig` (three positions a token)                     |
 | ZINC_RT inference                   | `src/compute/forward_zinc_rt.zig`, `src/zinc_rt/`                                                                      |
 
 The conceptual request path is: tokenize → load/activate model → prefill prompt →

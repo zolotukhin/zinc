@@ -39,7 +39,7 @@ typedef struct { unsigned M, K, a_offset, x_offset, y_offset, acc_mode; } DmmvPu
 typedef struct { DmmvPush a, b; } PairPush;
 typedef struct { unsigned K, rows[4], types[4]; } MultiPush;
 typedef struct { MultiPush p; unsigned target; } MultiWaitPush;
-typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; } KeyPush;
+typedef struct { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring, shift; } KeyPush;
 typedef struct { unsigned dim, base, rope_half; float eps; } QPush;
 typedef struct { QPush q; KeyPush key; unsigned heads; } QStorePush;
 typedef struct { unsigned t0, base, heads, stride, kpool, n_top; float scale; } ScorePush;
@@ -158,6 +158,7 @@ static CudaBuf *w_in, *xin, *w_q[SETS], *w_kk[SETS], *w_v[SETS], *w_ik[SETS], *w
 static CudaBuf *q_norm, *k_norm, *inv_freq, *x, *k, *q, *scores, *mask, *list, *ws, *cand, *yq, *yk, *yv, *chain;
 static uint16_t *h_raw, *h_pooled, *h_ties;  // h_ties: the last set's pooled keys
 static uint32_t g_total;  // ForwardCuda.chain_total
+static uint32_t g_shift;  // what the tokens' rotary positions are ahead of their places
 
 static void launch(CudaCmd *cmd, CudaPipe *p, unsigned gx, unsigned gy, unsigned bx, CudaBuf **bufs, unsigned n, const void *push, size_t size, int early) {
     const uint32_t grid[3] = {gx, gy, 1}, blk[3] = {bx, 1, 1};
@@ -201,8 +202,8 @@ static SplitPush split_push(unsigned t0, unsigned base, unsigned blocks, unsigne
 // qsaDispatch's launches in order. With `merge`, one token's selection is left
 // to its Q, K and V launch (qkvSelectDispatch), as decode runs it in order.
 static void indexer(CudaCmd *cmd, unsigned s, unsigned T, unsigned base, int keys_only, int split, int merge) {
-    const KeyPush kp = {DIM, base, T, base / KPOOL, KPOOL, 32, 1e-6f, RING};
-    const QPush qp = {DIM, base, 32, 1e-6f};
+    const KeyPush kp = {DIM, base, T, base / KPOOL, KPOOL, 32, 1e-6f, RING, g_shift};
+    const QPush qp = {DIM, base + g_shift, 32, 1e-6f};
     const DmmvPush mk = {DIM, NE, 0, 0, 0, 0}, mq = {HEADS * DIM, NE, 0, 0, 0, 0};
     const unsigned done = (base + T) / KPOOL - kp.g0;
     const int selects = !keys_only && base + T > FIRST;
@@ -247,7 +248,7 @@ static void early(CudaCmd *cmd, unsigned s, unsigned T, unsigned base, int keys_
     const EarlyProjPush pp = {DIM, heads * DIM, T, target};
     const unsigned proj = (pp.rows_k + pp.rows_q) / 4;
     LAUNCH(cmd, e_proj, proj, 1, 256, pp, 1, w_ik[s], w_iq[s], x, k, q, chain);
-    const EarlyNormPush np = {{DIM, base, T, g0, KPOOL, 32, 1e-6f, RING}, heads, count(proj)};
+    const EarlyNormPush np = {{DIM, base, T, g0, KPOOL, 32, 1e-6f, RING, g_shift}, heads, count(proj)};
     const unsigned norm = (heads + 1) * T + (base + T) / KPOOL - g0;
     LAUNCH(cmd, e_norm, norm, 1, DIM, np, 1, q, q_norm, inv_freq, k, raw[s], pooled[s], k_norm, chain);
     const uint32_t done = count(norm);
@@ -333,6 +334,7 @@ static void tally(unsigned T, unsigned base) {
     }
 }
 static void check(unsigned s, unsigned T, unsigned base, int keys_only, int split) {
+    g_shift = g_checks % 2 ? 0u - base / (2 + g_checks % 5) : 0;
     float *in = host((size_t)TMAX * NE * 4);
     for (size_t i = 0; i < (size_t)TMAX * NE; i++) in[i] = rf(3.0f);
     cuda_upload(ctx, xin, in, (size_t)TMAX * NE * 4);

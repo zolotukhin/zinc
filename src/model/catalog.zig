@@ -107,7 +107,8 @@ const inkling_rocm_context: u32 = 262144;
 pub const mtp_sidecar_file_name = "mtp.gguf";
 /// File name of a block drafter for the model beside it (qwen4_dflash.zig).
 pub const block_drafter_file_name = "dflash.gguf";
-/// File name of the picture encoder for the model beside it (glimmer_vision.zig).
+/// File name of the picture encoder for the model beside it (glimmer_vision.zig,
+/// qwen4_vision.zig).
 pub const vision_file_name = "vision.gguf";
 /// None of them can be loaded as a model.
 pub const companion_file_names = [_][]const u8{ mtp_sidecar_file_name, block_drafter_file_name, vision_file_name };
@@ -421,6 +422,12 @@ pub const entries = [_]CatalogEntry{
             .url = "https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/resolve/90c21e219ee542ceaf02bb5e55adaf34688e7c56/dflash2-Qwen4-35B-A3B-Q8_0.gguf?download=true",
             .sha256 = "1e439e77bc50babc765e0797434f5b30856005e05d64ad2ce21759bc5409704a",
             .size_bytes = 431_124_512,
+        },
+        // The model's own picture encoder, in F16.
+        .vision = .{
+            .url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/3260a77d6f04ad2a5b227b1915b6a1d148140fad/mmproj-F16.gguf?download=true",
+            .sha256 = "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6",
+            .size_bytes = 899_283_200,
         },
     },
     // Community fine-tunes, kept for users who want them. They run on ROCm
@@ -1032,8 +1039,8 @@ test "Qwen4 35B-A3B is a ROCm-qualified split download with an MTP sidecar and a
     const companions = entry.companions();
     try std.testing.expectEqualStrings(mtp_sidecar_file_name, companions[0].?.file_name);
     try std.testing.expectEqualStrings(block_drafter_file_name, companions[1].?.file_name);
-    try std.testing.expect(companions[2] == null);
-    for (companions[0..2]) |companion| try std.testing.expectEqual(@as(usize, 64), companion.?.artifact.sha256.len);
+    try std.testing.expectEqualStrings(vision_file_name, companions[2].?.file_name);
+    for (companions) |companion| try std.testing.expectEqual(@as(usize, 64), companion.?.artifact.sha256.len);
     // Installed as <id>/model.gguf; a by-path file with the upstream merged name also matches.
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/cache/models/qwen4-35b-a3b-q4k-m/model.gguf", "").?.id);
     try std.testing.expectEqualStrings(entry.id, findForLoadedModel(null, "/models/Qwen4-35B-A3B-Q4_K_M.gguf", "").?.id);

@@ -128,6 +128,23 @@ pub const Forward = union(enum) {
         };
     }
 
+    /// The prompt that `slot` reads has these pictures, until `closePictures`.
+    /// Every prompt says so: Qwen4's tokens stand elsewhere behind some.
+    fn openPictures(self: Forward, slot: u32, of_prompt: []const request_pictures.Picture) !void {
+        switch (self) {
+            .gemma, .inkling => if (of_prompt.len > 0) return error.PicturesUnavailable,
+            .glimmer => |g| if (comptime is_rocm) g.setSlotPictures(slot, of_prompt) else unreachable,
+            .qwen => |q| try q.openPictures(slot, of_prompt),
+        }
+    }
+    fn closePictures(self: Forward, slot: u32) void {
+        switch (self) {
+            .gemma, .inkling => {},
+            .glimmer => |g| if (comptime is_rocm) g.setSlotPictures(slot, &.{}) else unreachable,
+            .qwen => |q| q.closePictures(slot),
+        }
+    }
+
     /// A request takes `slot`, or ended there: only a conversation that waits
     /// for its next turn gives up memory for others.
     fn enterSlot(self: Forward, slot: u32) void {
@@ -274,9 +291,9 @@ pub const ReqChannel = struct {
     done: bool = false,
     /// True if generation errored on the worker (GPU/alloc failure).
     failed: bool = false,
-    /// Why, when the conversation outgrew the memory available for its K/V: a
-    /// shorter one still works. Written before `failed` is published.
-    out_of_memory: bool = false,
+    /// For its client, when that was for want of memory: a smaller request
+    /// still works. Written before `failed` is published.
+    out_of_memory: ?[]const u8 = null,
     /// Transport disconnected or reached a stop sequence. The worker observes
     /// this under the mutex and releases the slot at the next token boundary.
     cancelled: bool = false,
@@ -670,8 +687,11 @@ pub const ServeEngine = struct {
 
     /// Why the model reads no pictures, or null if it does.
     pub fn picturesUnavailableReason(self: *const ServeEngine) ?[]const u8 {
-        if (comptime is_rocm) if (self.glimmer()) |g| return g.picturesUnavailableReason();
-        return request_pictures.unsupported;
+        return switch (self.fwd) {
+            .gemma, .inkling => request_pictures.unsupported,
+            .glimmer => |g| if (comptime is_rocm) g.picturesUnavailableReason() else unreachable,
+            .qwen => |q| if (q.q4 != null) q.picturesUnavailableReason() else request_pictures.unsupported,
+        };
     }
 
     fn requestPictures(self: *ServeEngine, id: u64) []const request_pictures.Picture {
@@ -801,14 +821,16 @@ pub const ServeEngine = struct {
         self.sched.release(slot_id); // worker-only; frees the slot for a waiter
     }
 
-    /// `failSlot`, telling the client when `err` is a conversation that needs
-    /// more memory than there is.
+    /// `failSlot`, telling the client when `err` is a conversation or a picture
+    /// that needs more memory than there is.
     fn failSlotWith(self: *ServeEngine, slot_id: u32, err: anyerror) void {
-        if (err == error.KvCacheDoesNotFit) {
-            self.mutex.lock();
-            if (self.registry.get(self.sched.slots[slot_id].?.id)) |chan| chan.out_of_memory = true;
-            self.mutex.unlock();
-        }
+        self.mutex.lock();
+        if (self.registry.get(self.sched.slots[slot_id].?.id)) |chan| chan.out_of_memory = switch (err) {
+            error.KvCacheDoesNotFit => "The system has too little free memory for a conversation this long",
+            error.CudaBufferAllocFailed => if (chan.pictures.len > 0) "The card has too little free memory for a picture this large" else null,
+            else => null,
+        };
+        self.mutex.unlock();
         self.failSlot(slot_id);
     }
 
@@ -1349,8 +1371,13 @@ pub const ServeEngine = struct {
         fwd.watchPrompt(&watch);
         defer fwd.watchPrompt(null);
         // They belong to the request, which may be over when this returns.
-        if (comptime is_rocm) if (self.glimmer()) |g| g.setSlotPictures(slot_id, self.requestPictures(req.id));
-        defer if (comptime is_rocm) if (self.glimmer()) |g| g.setSlotPictures(slot_id, &.{});
+        const pictures = self.requestPictures(req.id);
+        fwd.openPictures(slot_id, pictures) catch |err| {
+            log.err("request {d} refused, {d} pictures: {s}", .{ req.id, pictures.len, @errorName(err) });
+            self.failSlot(slot_id);
+            return;
+        };
+        defer fwd.closePictures(slot_id);
         // Before any of the prompt runs: without this memory no
         // fallback below could finish it either.
         fwd.holdPrompt(slot_id, req.prompt_tokens) catch |err| {
@@ -1378,9 +1405,11 @@ pub const ServeEngine = struct {
             .qwen => |q| q.useCliMoeSlotPrefill(np) or (np > 1 and q.readsShortPrompts()),
             .gemma, .inkling, .glimmer => false,
         };
-        const use_batched = (np >= prefill_policy.batch_threshold or short_batched or fwd == .inkling or fwd == .glimmer) and
-            (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
-                !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
+        // Only a batched prefill has the rows of pictures.
+        const use_batched = pictures.len > 0 or
+            (np >= prefill_policy.batch_threshold or short_batched or fwd == .inkling or fwd == .glimmer) and
+                (host_io.getenv("ZINC_BATCHED_PREFILL") == null or
+                    !std.mem.eql(u8, host_io.getenv("ZINC_BATCHED_PREFILL").?, "0"));
         const batched = if (use_batched)
             (self.prefillSlot(slot_id, req.prompt_tokens) catch |err| blk: {
                 if (err == error.PromptStopped) {
@@ -1392,6 +1421,11 @@ pub const ServeEngine = struct {
                     progress.paused_at = fwd.promptPausedAt();
                     progress.read = progress.paused_at;
                     self.countPrefill(req.id, fwd.computedPrefillTokens(progress.read), pf_t0, timer_opt, false);
+                    return;
+                }
+                if (pictures.len > 0) {
+                    log.err("request {d} failed, a prompt with {d} pictures: {s}", .{ req.id, pictures.len, @errorName(err) });
+                    self.failSlotWith(slot_id, err);
                     return;
                 }
                 log.warn("request {d} batched slot prefill failed ({s}); resetting before fallback", .{ req.id, @errorName(err) });

@@ -17,6 +17,18 @@ pub const mark = "\xff";
 
 pub const unsupported = "This model does not read pictures.";
 
+/// How closely the model is to look at a picture. A request's `detail` says it;
+/// `auto` is also for one without, and for words that no one knows here.
+pub const Detail = enum(u8) {
+    low,
+    auto,
+    high,
+
+    pub fn of(word: ?[]const u8) Detail {
+        return std.meta.stringToEnum(Detail, word orelse "") orelse .auto;
+    }
+};
+
 /// How a model reads pictures.
 pub const Reader = struct {
     /// Its own token for a picture in a chat prompt, and those around one.
@@ -25,10 +37,9 @@ pub const Reader = struct {
     end: []const u8,
     /// Pixels along the sides of what one token stands for.
     side: u32,
-    /// The most tokens for a picture, as the model was trained, and for one that
-    /// is asked for with `detail: "low"`.
-    most: u32,
-    low: u32 = 256,
+    /// The most tokens for a picture. `high` is as the model was trained, and
+    /// `auto` is less where that would take a prompt seconds longer.
+    most: std.EnumArray(Detail, u32),
     /// The size at which it sees a picture, for a width, a height, `side` and the
     /// most tokens, and how the picture gets there.
     size: *const fn (u32, u32, u32, u32) resize.Size,
@@ -43,11 +54,19 @@ pub const Reader = struct {
 
 const readers = [_]Reader{
     // Muse Glimmer 1.5
-    .{ .token = "<|patch|>", .start = "<|image_start|>", .end = "<|image_end|>", .side = 28, .most = 4096, .size = resize.gridSize, .filter = .lanczos },
+    .{ .token = "<|patch|>", .start = "<|image_start|>", .end = "<|image_end|>", .side = 28, .most = .init(.{ .low = 256, .auto = 4096, .high = 4096 }), .size = resize.gridSize, .filter = .lanczos },
+    // Qwen4
+    .{ .token = "<|image_pad|>", .start = "<|vision_start|>", .end = "<|vision_end|>", .side = 32, .most = .init(.{ .low = 256, .auto = 4096, .high = 16384 }), .size = qwenSize, .filter = .bicubic },
 };
 
+/// Qwen's models get at least 64 tokens for a picture. One that is too narrow
+/// for them has more here than any model reads.
+fn qwenSize(width: u32, height: u32, side: u32, most: u32) resize.Size {
+    return resize.smartSize(width, height, side, 64, most) catch .{ .width = 1 << 24, .height = side };
+}
+
 /// A picture as a request names it.
-pub const Part = struct { url: []const u8 = "", low: bool = false };
+pub const Part = struct { url: []const u8 = "", detail: Detail = .auto };
 
 /// What is wrong with a request's pictures, for its client.
 pub const Problem = struct {
@@ -116,7 +135,7 @@ const Recent = struct {
         var hash = std.crypto.hash.Blake3.init(.{});
         // No two of `readers` have the same token for a picture.
         hash.update(reader.token);
-        hash.update(&.{@intFromBool(part.low)});
+        hash.update(&.{@backingInt(part.detail)});
         hash.update(part.url);
         var source: Source = undefined;
         hash.final(&source);
@@ -189,10 +208,10 @@ fn decode(gpa: std.mem.Allocator, reader: *const Reader, part: Part, number: usi
         error.UnsupportedPictureVariant => problem.say("Picture {d} is of a rare kind of {s} that cannot be read.", .{ number, decoder.formatName(file) orelse "file" }),
     };
     defer whole.deinit(gpa);
-    const size = reader.size(whole.width, whole.height, reader.side, if (part.low) reader.low else reader.most);
+    const size = reader.size(whole.width, whole.height, reader.side, reader.most.get(part.detail));
     const columns = size.width / reader.side;
     const rows = size.height / reader.side;
-    if (columns * rows > reader.most) return problem.say("Picture {d} is too narrow to be read.", .{number});
+    if (columns * rows > reader.most.get(.high)) return problem.say("Picture {d} is too narrow to be read.", .{number});
     const pixels = resize.resample(gpa, whole, size.width, size.height, reader.filter) catch |err| return switch (err) {
         error.OutOfMemory => |e| e,
         error.InvalidPictureSize => problem.say("Picture {d} is damaged or incomplete.", .{number}),
@@ -271,6 +290,7 @@ pub fn place(gpa: std.mem.Allocator, prompt: []const u32, ids: Ids, pictures: []
         next += 1;
         whole.appendAssumeCapacity(ids.start);
         p.first = @intCast(whole.items.len);
+        p.token = ids.picture;
         for (whole.addManyAsSliceAssumeCapacity(p.tokens()), 0..) |*to, i| to.* = p.id(@intCast(i));
         whole.appendAssumeCapacity(ids.end);
     }
@@ -293,6 +313,7 @@ test "pictures take their marks' places in the prompt" {
     try testing.expectEqual(list[0].id(3), prompt[5]);
     try testing.expectEqualSlices(u32, &.{ 81, 6, 80, list[1].id(0), 81 }, prompt[6..]);
     try testing.expectEqual(9, list[1].first);
+    try testing.expectEqual(92, list[1].token);
     try testing.expectError(error.PictureMarks, place(testing.allocator, &.{ 5, 92, 6 }, ids, &list));
     try testing.expectError(error.PictureMarks, place(testing.allocator, &.{ 92, 92, 92 }, ids, &list));
 }
@@ -328,23 +349,25 @@ const small_png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAAAAADRSSBWAAAAC0lEQVR42mPQO
 
 test "a data URL becomes pixels, and anything else says what is wrong" {
     var problem: Problem = .{};
-    const good = [_]Part{ .{ .url = "data:image/png;base64," ++ small_png }, .{ .url = "DATA:image/png;BASE64," ++ small_png, .low = true } };
-    const reader = &readers[0];
-    const list = try read(testing.allocator, reader, &good, 100, &problem);
-    defer free(testing.allocator, list);
-    try testing.expectEqual(list[0].columns * list[0].rows * reader.side * reader.side * 3, list[0].pixels.len);
-    // The same file at the same size is the same picture.
-    try testing.expectEqual(list[0].key, list[1].key);
-    // Sent again, they are not decoded again.
-    const known = recent.list.items.len;
-    const again = try read(testing.allocator, reader, &good, 100, &problem);
-    defer free(testing.allocator, again);
-    try testing.expectEqual(known, recent.list.items.len);
-    for (list, again) |a, b| {
-        try testing.expectEqual(a.key, b.key);
-        try testing.expectEqualSlices(u8, a.pixels, b.pixels);
-        try testing.expect(a.pixels.ptr != b.pixels.ptr);
+    const good = [_]Part{ .{ .url = "data:image/png;base64," ++ small_png }, .{ .url = "DATA:image/png;BASE64," ++ small_png, .detail = .low } };
+    for (&readers) |*r| {
+        const list = try read(testing.allocator, r, &good, 200, &problem);
+        defer free(testing.allocator, list);
+        try testing.expectEqual(list[0].columns * list[0].rows * r.side * r.side * 3, list[0].pixels.len);
+        // The same file at the same size is the same picture.
+        try testing.expectEqual(list[0].key, list[1].key);
+        // Sent again, they are not decoded again.
+        const known = recent.list.items.len;
+        const again = try read(testing.allocator, r, &good, 200, &problem);
+        defer free(testing.allocator, again);
+        try testing.expectEqual(known, recent.list.items.len);
+        for (list, again) |a, b| {
+            try testing.expectEqual(a.key, b.key);
+            try testing.expectEqualSlices(u8, a.pixels, b.pixels);
+            try testing.expect(a.pixels.ptr != b.pixels.ptr);
+        }
     }
+    const reader = &readers[0];
     for ([_]struct { []const u8, []const u8 }{
         .{ "https://example.com/a.png", "in the request itself" },
         .{ "", "in the request itself" },
@@ -361,4 +384,24 @@ test "a data URL becomes pixels, and anything else says what is wrong" {
     try testing.expectError(error.BadPicture, read(testing.allocator, reader, &good, 0, &problem));
     try testing.expect(std.mem.indexOf(u8, problem.message(), "longer than the context") != null);
     try testing.expect(std.mem.endsWith(u8, unplaced(reader, &problem), "the text <|patch|>."));
+}
+
+test "Qwen4 sees a picture as at least 64 tokens, and none over 200 times as long as wide" {
+    const reader = &readers[1];
+    for ([_]struct { [2]u32, ?[]const u8, [2]u32 }{
+        .{ .{ 2, 1 }, null, .{ 12, 6 } },
+        .{ .{ 1920, 1080 }, "auto", .{ 60, 34 } },
+        .{ .{ 1920, 1080 }, "low", .{ 21, 12 } },
+        .{ .{ 1920, 1080 }, "high", .{ 60, 34 } },
+        .{ .{ 3840, 2160 }, "sharp", .{ 85, 48 } },
+        .{ .{ 3840, 2160 }, "high", .{ 120, 68 } },
+        .{ .{ 8000, 6000 }, "high", .{ 147, 110 } },
+    }) |case| {
+        const size = reader.size(case[0][0], case[0][1], reader.side, reader.most.get(.of(case[1])));
+        try testing.expectEqual([2]u32{ case[2][0] * reader.side, case[2][1] * reader.side }, [2]u32{ size.width, size.height });
+    }
+    for (reader.most.values) |most| {
+        const size = reader.size(1, 201, reader.side, most);
+        try testing.expect(size.width / reader.side * (size.height / reader.side) > reader.most.get(.high));
+    }
 }

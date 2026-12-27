@@ -160,6 +160,7 @@ comptime {
         _ = @import("compute/forward_cuda_gemma.zig");
         if (gpu.is_rocm) _ = @import("compute/glimmer_memory.zig");
         if (gpu.is_rocm) _ = @import("compute/glimmer_vision.zig");
+        if (gpu.is_rocm) _ = @import("compute/qwen4_vision.zig");
         _ = @import("model/catalog.zig");
         _ = @import("model/managed.zig");
     }
@@ -2054,6 +2055,26 @@ fn nativeScoringRun(config: Config) bool {
     return config.command == .run and (host_io.getenv("ZINC_TF_SCORE") != null or host_io.getenv("ZINC_KL_BASE") != null);
 }
 
+/// The pictures of a scored prompt, from the files that `ZINC_TF_PICTURES` names.
+fn scoredPictures(tokenizer: *const tokenizer_mod.Tokenizer, max_ctx: u32, allocator: std.mem.Allocator) !?teacher_force.Pictures {
+    const names = host_io.getenv("ZINC_TF_PICTURES") orelse return null;
+    const reader = request_pictures.Reader.of(tokenizer) orelse return error.PicturesUnavailable;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    var parts: std.ArrayList(request_pictures.Part) = .empty;
+    var it = std.mem.splitScalar(u8, names, ',');
+    while (it.next()) |name| {
+        const file = try std.Io.Dir.cwd().readFileAlloc(host_io.io, name, arena.allocator(), .limited(64 << 20));
+        try parts.append(arena.allocator(), .{ .url = try std.fmt.allocPrint(arena.allocator(), "data:image/png;base64,{b64}", .{file}) });
+    }
+    var problem: request_pictures.Problem = .{};
+    const list = request_pictures.read(allocator, reader, parts.items, max_ctx, &problem) catch |err| {
+        if (err == error.BadPicture) log.err("ZINC_TF_PICTURES: {s}", .{problem.message()});
+        return err;
+    };
+    return .{ .ids = request_pictures.Ids.of(tokenizer, reader).?, .list = list };
+}
+
 /// Run the scoring that nativeScoringRun found instead of a prompt. runCuda
 /// has already refused both variables at once.
 fn runNativeScoring(fwd: anytype, model: *loader_cuda_mod.Model, tokenizer: *const tokenizer_mod.Tokenizer, max_ctx: u32, allocator: std.mem.Allocator) !void {
@@ -2063,7 +2084,9 @@ fn runNativeScoring(fwd: anytype, model: *loader_cuda_mod.Model, tokenizer: *con
     if (tf_path) |path| {
         const out_path = if (host_io.getenv("ZINC_TF_OUT")) |o| try allocator.dupe(u8, o) else try teacher_force.defaultOutPath(allocator, path);
         defer allocator.free(out_path);
-        return teacher_force.run(fwd, path, out_path, max_ctx, adjust, allocator);
+        const pictures = try scoredPictures(tokenizer, max_ctx, allocator);
+        defer if (pictures) |p| request_pictures.free(allocator, p.list);
+        return teacher_force.run(fwd, path, out_path, max_ctx, adjust, pictures, allocator);
     }
     const bos = if (tokenizer.prepend_bos) tokenizer.bos_id else null;
     var it = std.mem.splitScalar(u8, kl_paths.?, ',');
@@ -2679,7 +2702,7 @@ fn suggestCompanions(id: []const u8, model: *const loader_cuda_mod.Model, slots:
     if (!gpu.is_rocm) return;
     const drafter = if (model.drafter_path != null or host_io.getenv("ZINC_DFLASH") != null) null else missingBlockDrafter(id, model.config, model.placement, slots);
     const entry = catalog_mod.find(id) orelse return;
-    const encoder = if (model.vision_path != null or host_io.getenv("ZINC_VISION_FILE") != null or !loader_cuda_mod.packsGlimmer(model.config)) null else entry.vision;
+    const encoder = if (model.vision_path != null or host_io.getenv("ZINC_VISION_FILE") != null or !loader_cuda_mod.readsPictures(model.config)) null else entry.vision;
     if (drafter == null and encoder == null) return;
     // A pull would replace an earlier file rather than add to it, as warnIfOutdated says.
     if (managed_mod.isOutdated(id, model.allocator)) return;
@@ -4816,8 +4839,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
     logServeTimings(@intCast(chan.prefill_tokens), generated_tokens, chan.prefill_wall_ns, chan.decode_wall_ns);
     if (generation_failed) {
         log.warn("request {d} failed during GPU generation", .{id});
-        const message = if (chan.out_of_memory) "The system has too little free memory for a conversation this long" else "GPU generation failed";
-        const metadata = try buildCudaServeErrorJson(allocator, message, chan.mtp);
+        const metadata = try buildCudaServeErrorJson(allocator, chan.out_of_memory orelse "GPU generation failed", chan.mtp);
         defer allocator.free(metadata);
         if (stream_response) {
             if (!write_failed) {
@@ -4825,7 +4847,7 @@ fn handleServeGenerate(ctx: *ServeGenerateCtx, conn: *http_mod.Connection, body:
                 conn.writeSseDone() catch {};
             }
         } else {
-            try conn.sendJson(if (chan.out_of_memory) 503 else 500, metadata);
+            try conn.sendJson(if (chan.out_of_memory != null) 503 else 500, metadata);
         }
         return;
     }

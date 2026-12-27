@@ -1,5 +1,6 @@
 """Tests for tools/teacher_force.py: file layout, the reference request and the comparison."""
 
+import base64
 import contextlib
 import http.server
 import io
@@ -16,17 +17,24 @@ import teacher_force as tf
 
 
 class FakeLlamaServer(http.server.BaseHTTPRequestHandler):
-    """Answers /apply-template, /tokenize and /completion like llama-server."""
+    """Answers /apply-template, /tokenize, /completion and /props like llama-server."""
 
     requests = []
+
+    def do_GET(self):
+        self.answer({"media_marker": "<mark>"} if self.path == "/props" else None)
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         FakeLlamaServer.requests.append((self.path, body))
+        reply = None
         if self.path == "/apply-template":
-            reply = {"prompt": "<user>" + body["messages"][-1]["content"] + "</user>"}
+            content = body["messages"][-1]["content"]
+            if not isinstance(content, str):
+                content = "".join(part.get("text", "<__media_ab12__>") for part in content)
+            reply = {"prompt": "<user>" + content + "</user>"}
         elif self.path == "/tokenize":
-            reply = {"tokens": [1] + [ord(c) for c in body["content"]]}
+            reply = {"tokens": [1] * body["add_special"] + [ord(c) for c in body["content"]]}
         elif self.path == "/completion":
             pieces = [("Hi", 72, 0.25), (" there", 73, 0.5), ("!", 74, 2.0)]
             probs = [
@@ -34,7 +42,12 @@ class FakeLlamaServer(http.server.BaseHTTPRequestHandler):
                 for p, t, nll in pieces
             ]
             reply = {"content": "Hi there!", "tokens": [t for _, t, _ in pieces], "completion_probabilities": probs, "stop_type": "eos"}
-        else:
+            if isinstance(body["prompt"], dict):
+                reply["tokens_evaluated"] = 500
+        self.answer(reply)
+
+    def answer(self, reply):
+        if reply is None:
             self.send_error(404)
             return
         data = json.dumps(reply).encode()
@@ -100,20 +113,21 @@ class TeacherForceTests(unittest.TestCase):
         self.assertEqual(tuple(header.split()), tf.ZINC_COLUMNS)
         self.assertEqual(float(re.search(r"tie_tolerance: f32 = ([0-9.e+-]+);", source).group(1)), tf.TIE_TOLERANCE)
 
-    def test_reference_sends_the_server_its_own_ids_and_writes_both_files(self):
+    def reference(self, *options):
+        """Ask a fake server for the reply to the prompt "ab"."""
         server = http.server.HTTPServer(("127.0.0.1", 0), FakeLlamaServer)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
             FakeLlamaServer.requests = []
-            prompt = self.write("prompt.txt", "ab")
             url = f"http://127.0.0.1:{server.server_address[1]}"
-            code, out, _ = run_quietly(
-                ["reference", "--server", url, "--prompt-file", prompt, "--chat", "--template-kwargs", '{"enable_thinking": false}', "--max-tokens", "3", "--out", str(self.dir / "out")]
-            )
+            return run_quietly(["reference", "--server", url, "--prompt-file", self.write("prompt.txt", "ab"), *options, "--max-tokens", "3", "--out", str(self.dir / "out")])
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_reference_sends_the_server_its_own_ids_and_writes_both_files(self):
+        code, out, _ = self.reference("--chat", "--template-kwargs", '{"enable_thinking": false}')
         self.assertEqual(code, 0)
         paths = [p for p, _ in FakeLlamaServer.requests]
         self.assertEqual(paths, ["/apply-template", "/tokenize", "/completion"])
@@ -129,6 +143,17 @@ class TeacherForceTests(unittest.TestCase):
         meta = json.loads((self.dir / "out" / "reference.json").read_text())
         self.assertEqual(meta["context_needed"], len(ids) + 2)
         self.assertIn(f"-c {len(ids) + 2}", out)
+
+    def test_reference_puts_the_models_token_where_the_server_has_a_picture(self):
+        pictures = [self.write("a.png", "one"), self.write("b.png", "two")]
+        code, out, _ = self.reference("--chat", "--picture", pictures[0], "--picture", pictures[1], "--picture-token", "#")
+        self.assertEqual(code, 0)
+        prompt = {"prompt_string": "<user><mark><mark>ab</user>", "multimodal_data": [base64.b64encode(p).decode() for p in (b"one", b"two")]}
+        self.assertEqual(FakeLlamaServer.requests[-1][1]["prompt"], prompt)
+        ids = [1] + [ord(c) for c in "<user>##ab</user>"]
+        self.assertEqual(tf.read_tf_file(self.dir / "out" / "tf.bin"), (ids, [72, 73, 74]))
+        self.assertIn("-c 502", out)
+        self.assertEqual(self.reference("--picture", pictures[0])[0], 2)
 
     def test_compare_reports_agreement_and_passes_a_consistent_run(self):
         ref = self.write("ref.jsonl", reference_lines([(5, 0.1, "Pa"), (6, 0.2, "ris"), (7, 0.3, "."), (8, 0.4, " It")]))

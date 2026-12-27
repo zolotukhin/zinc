@@ -76,7 +76,7 @@ enum {
 };
 
 // One rocm_fill: a copy from host memory by the GPU's copy engine, and the
-// launch that reads it. Each signal is 1 until that is done.
+// last launch that reads it. Each signal is 1 until that is done.
 typedef struct {
     hsa_signal_t copied, read;
 } DirectFill;
@@ -106,7 +106,8 @@ struct DirectQueue {
     CudaPipe copy; // copy_f32, which every module has
     DirectFill fill[DIRECT_FILLS]; // number n has the signals of n % DIRECT_FILLS
     uint64_t fills;
-    DirectFill* reading; // what the next launch reads
+    const DirectFill* arriving; // whose copy the next launch waits for
+    DirectFill* reading;        // which the next launch is the last to read
 };
 
 // The context whose queue is open. One at a time: freeing memory waits for it.
@@ -416,21 +417,21 @@ static int direct_launch(CudaCtx* ctx, CudaPipe* pipe, const uint32_t grid[3], c
     packet.group_segment_size = shared_bytes ? ((pipe->group_size + 15) & ~15u) + shared_bytes : pipe->group_size;
     packet.kernel_object = pipe->object;
     packet.kernarg_address = at;
-    DirectFill* const fill = dq->reading;
-    dq->reading = NULL;
-    if (fill) {
+    const DirectFill* const arriving = dq->arriving;
+    if (arriving) {
         // The queue goes no further until the copy is done.
         hsa_barrier_and_packet_t wait;
         memset(&wait, 0, sizeof wait);
-        wait.dep_signal[0] = fill->copied;
+        wait.dep_signal[0] = arriving->copied;
         direct_put(ctx, &wait, direct_header(HSA_PACKET_TYPE_BARRIER_AND, 0, HSA_FENCE_SCOPE_NONE, HSA_FENCE_SCOPE_NONE));
-        packet.completion_signal = fill->read;
     }
+    if (dq->reading) packet.completion_signal = dq->reading->read;
+    dq->arriving = dq->reading = NULL;
     const int fresh = dq->fresh, behind = ordered || fresh || dq->after_copy;
     dq->fresh = dq->after_copy = 0;
     // The L2 may hold what a launch read there before a fill, too.
     direct_put(ctx, &packet,
-               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, behind, fresh || fill ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
+               direct_header(HSA_PACKET_TYPE_KERNEL_DISPATCH, behind, fresh || arriving ? HSA_FENCE_SCOPE_SYSTEM : HSA_FENCE_SCOPE_AGENT,
                              HSA_FENCE_SCOPE_NONE));
     dq->open = 1;
     return 1;
@@ -472,8 +473,8 @@ static int direct_download(CudaCtx* ctx, void* dst, const void* src, size_t size
 // A matrix that has no video memory of its own is copied into a buffer ahead
 // of each launch that reads it, while the launches before that one run. Such
 // a fill begins once the launch that read the buffer last is done, and the
-// launch that reads it waits for the copy. The signals do all of that, so the
-// host can put a whole pass of launches and fills at once.
+// first launch that reads it waits for the copy. The signals do all of that,
+// so the host can put a whole pass of launches and fills at once.
 
 // Wait until `signal` is 0.
 static int direct_signalled(CudaCtx* ctx, hsa_signal_t signal) {
@@ -506,7 +507,7 @@ static uint64_t direct_fill(CudaCtx* ctx, void* dst, const void* src, size_t siz
 // no launch has read.
 static void direct_end_fills(CudaCtx* ctx) {
     DirectQueue* dq = ctx->dq;
-    dq->reading = NULL;
+    dq->arriving = dq->reading = NULL;
     for (int i = 0; i < DIRECT_FILLS; ++i)
         if (dq->fill[i].read.handle) dq->hsa_signal_store_screlease(dq->fill[i].read, 0);
     for (int i = 0; i < DIRECT_FILLS; ++i)

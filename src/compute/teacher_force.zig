@@ -21,9 +21,13 @@
 //! only near ties should differ; a larger gap means the scored logits are not
 //! the ones the engine samples from (a stale row, a missing scale or cap), and
 //! the run says so.
+//!
+//! A prompt with pictures has the model's own token for one in the place of
+//! each, and `ZINC_TF_PICTURES=<file>,<file>` names their files in that order.
 const std = @import("std");
 const host_io = @import("host_io");
 const kl_eval = @import("kl_eval.zig");
+const request_pictures = @import("../server/request_pictures.zig");
 
 const log = std.log.scoped(.teacher_force);
 
@@ -63,12 +67,12 @@ pub const Request = struct {
             if (t.* >= vocab) return error.TokenOutOfVocabulary;
         }
     }
+};
 
-    /// Positions the forward pass must hold: the prompt and every reply token
-    /// but the last, which is scored and never fed.
-    pub fn contextNeeded(self: Request) u64 {
-        return @as(u64, self.n_prompt) + self.n_reply - 1;
-    }
+/// The pictures of a prompt, without their places, and the tokens for them.
+pub const Pictures = struct {
+    ids: request_pictures.Ids,
+    list: []request_pictures.Picture,
 };
 
 /// One scored position.
@@ -146,14 +150,15 @@ pub fn writeLine(out: *std.ArrayList(u8), allocator: std.mem.Allocator, index: u
 pub const header_line = "# index token nll rank top top_logprob engine_top engine_gap\n";
 
 /// Run the scoring on `fwd` (needs resetState, prefillBatched, decodeStep,
-/// readLogits and d.vocab) and write the result.
+/// readLogits and d.vocab, and openPictures for pictures) and write the result.
 /// @param fwd A native forward pass.
 /// @param path The scoring file.
 /// @param out_path Where the per-token lines go.
 /// @param max_ctx The context the forward pass was built for.
 /// @param adjust The model's logit scale and soft cap.
+/// @param pictures Those of the prompt, if it has any.
 /// @param allocator Scratch allocator.
-pub fn run(fwd: anytype, path: []const u8, out_path: []const u8, max_ctx: u32, adjust: kl_eval.LogitAdjust, allocator: std.mem.Allocator) !void {
+pub fn run(fwd: anytype, path: []const u8, out_path: []const u8, max_ctx: u32, adjust: kl_eval.LogitAdjust, pictures: ?Pictures, allocator: std.mem.Allocator) !void {
     const file = try std.Io.Dir.cwd().openFile(host_io.io, path, .{});
     defer file.close(host_io.io);
     const size = (try file.stat(host_io.io)).size;
@@ -167,10 +172,6 @@ pub fn run(fwd: anytype, path: []const u8, out_path: []const u8, max_ctx: u32, a
         log.err("{s} is not a teacher-forcing file this run can read (magic, counts or size)", .{path});
         return err;
     };
-    if (request.contextNeeded() > max_ctx) {
-        log.err("{s} needs {d} positions; pass -c {d} or more", .{ path, request.contextNeeded(), request.contextNeeded() });
-        return error.ContextTooSmall;
-    }
     const vocab: u32 = fwd.d.vocab;
     const all = try allocator.alloc(u32, @as(usize, request.n_prompt) + request.n_reply);
     defer allocator.free(all);
@@ -178,10 +179,27 @@ pub fn run(fwd: anytype, path: []const u8, out_path: []const u8, max_ctx: u32, a
         log.err("{s} has a token outside the model's {d}-entry vocabulary", .{ path, vocab });
         return err;
     };
+    const reply = all[request.n_prompt..];
+    const placed: ?[]u32 = if (pictures) |p| request_pictures.place(allocator, all[0..request.n_prompt], p.ids, p.list) catch |err| {
+        log.err("{s} needs token {d} in the place of each of the {d} pictures", .{ path, p.ids.picture, p.list.len });
+        return err;
+    } else null;
+    defer if (placed) |p| allocator.free(p);
+    const prompt = placed orelse all[0..request.n_prompt];
+    // The last token of the reply is scored and never fed.
+    const needed = prompt.len + reply.len - 1;
+    if (needed > max_ctx) {
+        log.err("{s} needs {d} positions; pass -c {d} or more", .{ path, needed, needed });
+        return error.ContextTooSmall;
+    }
+    if (pictures) |p| {
+        if (comptime !@hasDecl(std.meta.Child(@TypeOf(fwd)), "openPictures")) return error.PicturesUnavailable;
+        try fwd.openPictures(0, p.list);
+    }
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(allocator);
     var timer = try host_io.Timer.start();
-    const summary = try forceReply(fwd, all[0..request.n_prompt], all[request.n_prompt..], adjust, &out, allocator);
+    const summary = try forceReply(fwd, prompt, reply, adjust, &out, allocator);
 
     const of = try std.Io.Dir.cwd().createFile(host_io.io, out_path, .{});
     defer of.close(host_io.io);
@@ -242,7 +260,6 @@ test "Request.parse reads the counts and the ids, and checks the size exactly" {
     const r = try Request.parse(bytes);
     try std.testing.expectEqual(@as(u32, 2), r.n_prompt);
     try std.testing.expectEqual(@as(u32, 3), r.n_reply);
-    try std.testing.expectEqual(@as(u64, 4), r.contextNeeded());
     var ids: [5]u32 = undefined;
     try r.ids(bytes, 10, &ids);
     try std.testing.expectEqualSlices(u32, &.{ 7, 8, 1, 2, 3 }, &ids);

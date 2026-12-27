@@ -112,7 +112,7 @@ past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Since 0.6.0,
 Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md) with four slots of
 262,144 tokens on a 32 GB card and one on a 16 GB card, and in builds after 0.6.0
-it [reads pictures](ROCM_GLIMMER.md#pictures) there. On the ordinary engine,
+it [reads pictures](ROCM_GLIMMER.md#pictures) there, as [Qwen4 does](#pictures). On the ordinary engine,
 which `ZINC_GLIMMER_PACKED=0` selects, it has one slot; given `--parallel`, each gets 2,048 tokens
 unless `-c` says otherwise.
 Without `--parallel`, Qwen 3.5-3.8 take as many of the default four slots as the
@@ -268,8 +268,9 @@ zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
 The upstream Q4_K_M is published as three split parts. `zinc model pull`
 streams them into one `model.gguf`, byte for byte as `llama-gguf-split --merge`
 writes it, and checks the merged file's SHA256. No second copy is staged. It
-also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, since
-0.6.0, the block drafter (below) as `dflash.gguf`. The download is 35.3 GB in all.
+also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model, since 0.6.0
+the block drafter (below) as `dflash.gguf`, and in builds after 0.6.0 the encoder
+for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
 
 - **Memory.** About 21 GB of weights go to the card, plus 2 GB for the MTP
   block. The 11.5 GB per-layer n-gram table stays in the file mapping and is
@@ -457,11 +458,68 @@ also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model and, since
 To load a file you already have instead:
 
 ```bash
-ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
+ZINC_VISION_FILE=mmproj-F16.gguf ZINC_MTP_SIDECAR=mtp-Qwen4-35B-A3B-Q8_0.gguf \
   zinc serve -m Qwen4-35B-A3B-Q4_K_M.gguf
 ```
 
 A file with the upstream name gets the managed id's default context.
+
+### Pictures
+
+In builds after 0.6.0, Qwen4 reads pictures: PNG or JPEG files as `data:` URLs in a
+message ([API](API.md#pictures)), those you add in the
+[browser chat](RUNNING_ZINC.md#browser-chat), and those an agent sends
+([OpenCode](OPENCODE.md), [Pi](PI.md), [OpenClaw](OPENCLAW.md)).
+
+```bash
+echo '{"messages": [{"role": "user", "content": [
+  {"type": "text", "text": "What does this invoice add up to?"},
+  {"type": "image_url", "image_url": {"url": "data:image/png;base64,'$(base64 -w0 invoice.png)'"}}
+]}]}' | curl http://localhost:9090/v1/chat/completions -H 'Content-Type: application/json' -d @-
+```
+
+For a model that is already installed, run `zinc model pull qwen4-35b-a3b-q4k-m` again:
+only the encoder, 0.9 GB, is downloaded. For a model given with `-m`, and for the
+[fine-tunes](#community-fine-tunes), `ZINC_VISION_FILE` names it: `mmproj-F16.gguf` from
+[unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF).
+`ZINC_VISION_FILE=off` leaves an installed one out.
+
+A picture becomes one token for every 32 by 32 pixels, at least 64 and at most 4,096 of
+them; a larger one is first made smaller, to about 2,048 by 2,048 pixels. With
+`"detail": "high"` in the request it can have 16,384, so a 3,840 by 2,160 screenshot is
+read at its full size, and with `"low"` 256. On an R9700, with a question of a few
+words behind the picture:
+
+| Picture               | Tokens | Encoder | First word after |
+| --------------------- | -----: | ------: | ---------------: |
+| 512 x 512             |    256 |   19 ms |            75 ms |
+| 900 x 640             |    560 |   32 ms |           110 ms |
+| 1920 x 1080           |  2,040 |  183 ms |           460 ms |
+| 4032 x 3024, a photo  |  4,015 |  534 ms |            1.0 s |
+| 3840 x 2160, `"high"` |  8,160 |   1.8 s |            2.9 s |
+
+The first picture after a start takes 0.25 s more, for the encoder's weights.
+
+- **Memory.** The encoder's weights stay in system memory, 0.9 GB from the first picture
+  on, and the card fetches them for each picture. Only while it reads one does the
+  encoder need room there: 0.08 GiB for 256 tokens, 0.23 GiB for 4,096 and 0.67 GiB
+  for 16,384. On a full card it takes the prompt's working memory for that time.
+- **Long conversations.** Pictures can stand anywhere in the context, and a
+  conversation with pictures comes back like any other, with one slot and with several.
+  The last 256 MiB of encoded pictures, about 32,000 tokens' worth, also stay in system
+  memory, for a prompt that has to be read again.
+- **Drafts** work as in any other text.
+- **Not read:** videos, and pictures by a web address.
+
+How it works: `src/compute/qwen4_vision.zig` runs 27 layers over patches of 16 by 16
+pixels, each over the whole picture, and four patches become one row of the text model.
+`src/compute/qwen4_pictures.zig` puts those rows in the places of the picture's tokens.
+Each of these has three positions, one in the text, one down and one across the picture,
+and the text behind it goes on from the largest of them: the 2,040 tokens of a full-HD
+screenshot move it on by 60 (`src/compute/picture_positions.zig`). The kernels that turn
+queries and keys read the three from a table where a chunk of the prompt has a picture;
+for text, before and behind, they take one number.
+`tools/validate_rocm_picture_positions.c` compares the two.
 
 ### FITQ routed experts (experimental)
 
@@ -523,7 +581,9 @@ Both engines see the server's token ids, so tokenizers cannot differ. Each
 line also records the token ZINC's argmax picked at that step; `compare`
 fails if one sits more than 0.001 logits below the scored top token, which
 would mean the scores are not of the logits ZINC samples from. A scoring run
-needs no `--prompt`. Both scorers apply the model's logit scale and final
+needs no `--prompt`. For a prompt with pictures, give their files to
+`reference` with `--picture` and to ZINC in `ZINC_TF_PICTURES`, separated by
+commas (Qwen4 only). Both scorers apply the model's logit scale and final
 soft cap, as sampling does; the 0.5.0 `ZINC_KL_BASE` scored the raw LM-head
 output, which skews Gemma 4, Muse Glimmer and Inkling figures (Qwen's are
 unaffected). Native CLI only (ROCm, CUDA): Qwen, Gemma, Muse

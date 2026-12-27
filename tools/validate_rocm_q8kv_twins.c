@@ -48,8 +48,8 @@ typedef struct { unsigned blocks, kv_heads; } StagePush;
 typedef struct { unsigned T, base, kpool, n_top, words, stride, use_mask; } TileListPush;
 typedef struct { unsigned T, base, heads, kv_heads, stride, scale, sink; } QsaAttnPush;
 typedef struct { QsaAttnPush a; float eps; } QsaAttnFusedPush;
-typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position; } QkvQ8Push;
-typedef struct { float eps; unsigned position; } FrontKvPush;
+typedef struct { unsigned head_dim; float eps; unsigned rope_dim, n_head, n_kv_head, position, shift; } QkvQ8Push;
+typedef struct { float eps; unsigned position, shift; } FrontKvPush;
 
 static CudaCtx *ctx;
 static char *src;
@@ -723,7 +723,8 @@ static void qsa_fused(unsigned base, unsigned T, unsigned n_top, unsigned fill, 
     CudaBuf *oa = upload(a, out_bytes);
     const TileListPush lp = {T, base, 4, n_top, words, blocks, use_mask};
     const QsaAttnPush ap = {T, base, HEADS, KV_HEADS, blocks, 0, 0};
-    const QkvQ8Push np = {HD, 1e-6f, 64, HEADS, KV_HEADS, base};
+    // Behind pictures, tokens turn by an earlier position than their place.
+    const QkvQ8Push np = {HD, 1e-6f, 64, HEADS, KV_HEADS, base, 0u - base / 3};
     run(front, HEADS + 2 * KV_HEADS, T, 1, (CudaBuf *[]){qb, kt, vb, wqb, wkb, fb, q, gates, cache[0][0], cache[0][1]}, 10, &np, sizeof np, HD * 4);
     run(list_pipe, tiles, 1, 1, (CudaBuf *[]){mb, lb, cb}, 3, &lp, sizeof lp, 0);
     run(skip, tiles, KV_HEADS, 1, (CudaBuf *[]){q, cache[0][0], cache[0][1], lb, cb, sink_buf, o}, 7, &ap, sizeof ap, 0);
@@ -734,7 +735,7 @@ static void qsa_fused(unsigned base, unsigned T, unsigned n_top, unsigned fill, 
     for (unsigned r = 0; r < repeats; r++) {
         memset(b, 0xFF, out_bytes);
         CudaBuf *ob = upload(b, out_bytes);
-        const FrontKvPush fp = {np.eps, base};
+        const FrontKvPush fp = {np.eps, base, np.shift};
         const QsaAttnFusedPush up = {ap, np.eps};
         run(front_kv, 2 * KV_HEADS, T, 1, (CudaBuf *[]){kb, vb, wkb, fb, turn, cache[1][0], cache[1][1]}, 7, &fp, sizeof fp, 0);
         for (unsigned kv = 0; r == 0 && kv < 2; kv++) {

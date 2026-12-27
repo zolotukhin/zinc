@@ -5696,10 +5696,12 @@ extern "C" __global__ void attention_split_combine_gate_ahead(const float* part,
 // row's own launch reads them at row 0, and its slot's K and V kv_stride
 // bytes apart. Each entry runs attention_split_list's (or the combine's) body
 // unchanged; the rows' slots may repeat, since nothing here writes the cache.
+// shift[i] is what the row's rotary position is ahead of its place pos[i] in
+// the cache, modulo 2^32 (ZincTurnText); only kernels that rotate read it.
 #define ZINC_SLOT_ROWS_MAX 8u
 struct ZincSlotRows {
     unsigned n;
-    unsigned row[ZINC_SLOT_ROWS_MAX], slot[ZINC_SLOT_ROWS_MAX], pos[ZINC_SLOT_ROWS_MAX];
+    unsigned row[ZINC_SLOT_ROWS_MAX], slot[ZINC_SLOT_ROWS_MAX], pos[ZINC_SLOT_ROWS_MAX], shift[ZINC_SLOT_ROWS_MAX];
 };
 struct AttnSplitRowsPush { AttnSplitPush a; unsigned kv_stride; ZincSlotRows t; };
 template <typename Kv>
@@ -22638,6 +22640,7 @@ extern "C" __global__ void deinterleave_qgate(const float* qfull, float* q_out, 
 // matches the standalone rms_norm kernel (one 256-thread block per head).
 // grid.y optionally spans consecutive tokens for speculative verification;
 // ordinary decode uses one row. Each row writes its own absolute KV position.
+// `position` is the rotary one: behind a picture it is not the cache's.
 struct QwenQkvPush {
     unsigned head_dim; float eps; unsigned rope_dim;
     unsigned n_head; unsigned n_kv_head; unsigned position; unsigned kv_offset;
@@ -22735,16 +22738,17 @@ extern "C" __global__ void qwen_norm_rope_qkv(
 // it, and each K and V head is quantized by zinc_kv_quantize on the same
 // 32-value groups, from the same floats. grid = (n_head + 2 * n_kv_head, T),
 // block 256, dynamic shared head_dim floats. Row t is position + t, read from
-// row t of qfull, k and v. head_dim % 32 == 0 (as the Q8 cache requires).
-struct QwenQkvQ8Push { unsigned head_dim; float eps; unsigned rope_dim; unsigned n_head; unsigned n_kv_head; unsigned position; };
+// row t of qfull, k and v, and rotated to position + t + shift (ZincTurnText).
+// head_dim % 32 == 0 (as the Q8 cache requires).
+struct QwenQkvQ8Push { unsigned head_dim; float eps; unsigned rope_dim; unsigned n_head; unsigned n_kv_head; unsigned position; unsigned shift; };
 // One token's heads at `position`, from that token's rows of qfull, k and v
 // (`token` rows in), into its rows of q_out and gate_out and the caches kd and
-// vd. sh: hd floats.
+// vd, rotated to position + shift. sh: hd floats.
 __device__ __forceinline__ void zinc_qwen_norm_rope_qkv_q8(
     const float* qfull, float* k, const float* v,
     const float* wq, const float* wk, const float* inv_freq,
     float* q_out, float* gate_out, ZincKvQ8* kd, ZincKvQ8* vd,
-    const QwenQkvQ8Push pc, const unsigned token, const unsigned position, float* sh)
+    const QwenQkvQ8Push pc, const unsigned token, const unsigned position, const unsigned shift, float* sh)
 {
     const unsigned hd = pc.head_dim, kv_dim = pc.n_kv_head * hd;
     // This position's first Q8 block in either cache.
@@ -22799,7 +22803,7 @@ __device__ __forceinline__ void zinc_qwen_norm_rope_qkv_q8(
     for (unsigned i = threadIdx.x; i < half_rot; i += blockDim.x) {
         float xi = sh[i];
         float xih = sh[i + half_rot];
-        float theta = (float)position * inv_freq[i];
+        float theta = (float)(position + shift) * inv_freq[i];
         float ct = cosf(theta);
         float st = sinf(theta);
         const float y0 = xi * ct - xih * st, y1 = xi * st + xih * ct;
@@ -22824,14 +22828,15 @@ extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8(
     QwenQkvQ8Push pc ZINC_DYN_SMEM_PARAM)
 {
     ZINC_DYN_SMEM(float, sh); // hd normalized, then rotated, values
-    zinc_qwen_norm_rope_qkv_q8(qfull, k, v, wq, wk, inv_freq, q_out, gate_out, kd, vd, pc, blockIdx.y, pc.position + blockIdx.y, sh);
+    zinc_qwen_norm_rope_qkv_q8(qfull, k, v, wq, wk, inv_freq, q_out, gate_out, kd, vd, pc, blockIdx.y, pc.position + blockIdx.y, pc.shift, sh);
 }
 
 // ---- qwen_norm_rope_qkv_rows / _q8_rows (Qwen4 slot rows' front-end) ---------
 // The front-end of a pass's rows, each at its own position on its own slot,
 // in one launch. Entry i = blockIdx.y of the table is row t.row[i] of qfull,
-// k(_in), v(_in), q_out and gate_out, at t.pos[i], writing the cache of slot
-// t.slot[i], kv_stride bytes from the previous one. Each block runs its
+// k(_in), v(_in), q_out and gate_out, at t.pos[i] and rotated to t.pos[i] +
+// t.shift[i], writing the cache of slot t.slot[i], kv_stride bytes from the
+// previous one. Each block runs its
 // one-row kernel's body on that row, so a row computes what decode's launch
 // for it does. grid = (n_head + 2 * n_kv_head, t.n), block 256, dynamic
 // shared head_dim floats. The rows' positions within one slot differ, so
@@ -22847,7 +22852,7 @@ extern "C" __global__ void qwen_norm_rope_qkv_rows(
     const unsigned q_dim = p.pc.n_head * p.pc.head_dim, kv_dim = p.pc.n_kv_head * p.pc.head_dim;
     const size_t slot_bytes = (size_t)p.t.slot[i] * p.kv_stride;
     QwenQkvPush pc = p.pc;
-    pc.position = p.t.pos[i];
+    pc.position = p.t.pos[i] + p.t.shift[i];
     pc.kv_offset = p.t.pos[i] * kv_dim;
     ZINC_DYN_SMEM(float, sh);
     zinc_qwen_norm_rope_qkv(qfull + (size_t)r * 2u * q_dim, k_in + (size_t)r * kv_dim, v_in + (size_t)r * kv_dim, wq, wk, inv_freq,
@@ -22865,7 +22870,7 @@ extern "C" __global__ __launch_bounds__(256) void qwen_norm_rope_qkv_q8_rows(
     const size_t slot_bytes = (size_t)p.t.slot[i] * p.kv_stride;
     ZINC_DYN_SMEM(float, sh);
     zinc_qwen_norm_rope_qkv_q8(qfull, k, v, wq, wk, inv_freq, q_out, gate_out,
-                               (ZincKvQ8*)((char*)kd + slot_bytes), (ZincKvQ8*)((char*)vd + slot_bytes), p.pc, p.t.row[i], p.t.pos[i], sh);
+                               (ZincKvQ8*)((char*)kd + slot_bytes), (ZincKvQ8*)((char*)vd + slot_bytes), p.pc, p.t.row[i], p.t.pos[i], p.t.shift[i], sh);
 }
 
 // ---- qwen_norm_rope_qkv_seq (Effort 28 4c-2: batched DECODE attn front-end) --
@@ -23934,17 +23939,37 @@ extern "C" __global__ void deinterleave_qgate_batched(const float* qfull, float*
     gate_out[(size_t)t * total + i] = qfull[src + pc.head_dim];
 }
 
+// ---- Where a token is rotated to --------------------------------------------
+// A text token turns each of its pairs of values by one position: its place in
+// the cache, plus a shift behind pictures, which take fewer positions than
+// places. A picture's token has three positions, those of its picture, its row
+// and its column, and pair i turns by number i % 3 (Qwen4's interleaved
+// M-RoPE). The kernels of prompt chunks with pictures (*_pictures) read the
+// three from a table. A text token's are equal there, so it comes out of them
+// as it does of the kernels for text, bit for bit.
+struct ZincTurnText {
+    unsigned at;
+    __device__ __forceinline__ float operator()(unsigned) const { return (float)at; }
+};
+struct ZincTurnPicture {
+    uint4 at;
+    __device__ __forceinline__ float operator()(unsigned i) const {
+        const unsigned axis = i % 3u;
+        return (float)(axis == 0u ? at.x : axis == 1u ? at.y : at.z);
+    }
+};
+
 // ---- rope_batched (Effort 26 T0: batched-prefill twin of rope) --------------
 // Batched twin of `rope` over T prompt tokens. x/y token-major [T, n_heads*stride];
 // block (head=blockIdx.x, token=blockIdx.y) rotates head `head` of token `t` at
 // sequence position base_position+t. Identical per-(head,position) math to `rope`.
 struct RopeBatchPush { unsigned stride, rope_dim, n_heads, base_position, freq_base_bits, attn_scale_bits; };
-extern "C" __global__ void rope_batched(const float* x, float* y, const float* inv_freq, RopeBatchPush pc) {
+template <typename Turn>
+__device__ __forceinline__ void zinc_rope_batched(const float* x, float* y, const float* inv_freq, const RopeBatchPush& pc, const Turn turn) {
     unsigned tid = threadIdx.x;
     unsigned head = blockIdx.x;
     unsigned t = blockIdx.y;
     unsigned base = ((size_t)t * pc.n_heads + head) * pc.stride;
-    unsigned position = pc.base_position + t;
     unsigned half_rot = pc.rope_dim >> 1;
     float freq_base = __uint_as_float(pc.freq_base_bits);
     float attn_scale = pc.attn_scale_bits != 0u ? __uint_as_float(pc.attn_scale_bits) : 1.0f;
@@ -23954,7 +23979,7 @@ extern "C" __global__ void rope_batched(const float* x, float* y, const float* i
         float xih = x[base + i + half_rot];
         float freq_i = use_buf ? inv_freq[i]
                                : (1.0f / powf(freq_base, (float)(2u * i) / (float)pc.rope_dim));
-        float theta = (float)position * freq_i;
+        float theta = turn(i) * freq_i;
         float ct = cosf(theta) * attn_scale;
         float st = sinf(theta) * attn_scale;
         y[base + i] = xi * ct - xih * st;
@@ -23963,6 +23988,15 @@ extern "C" __global__ void rope_batched(const float* x, float* y, const float* i
     for (unsigned i = pc.rope_dim + tid; i < pc.stride; i += blockDim.x)
         y[base + i] = x[base + i];
 }
+extern "C" __global__ void rope_batched(const float* x, float* y, const float* inv_freq, RopeBatchPush pc) {
+    zinc_rope_batched(x, y, inv_freq, pc, ZincTurnText{ pc.base_position + blockIdx.y });
+}
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// The same with entry base_position + t of `at` for token t.
+extern "C" __global__ void rope_batched_pictures(const float* x, float* y, const float* inv_freq, const uint4* at, RopeBatchPush pc) {
+    zinc_rope_batched(x, y, inv_freq, pc, ZincTurnPicture{ at[pc.base_position + blockIdx.y] });
+}
+#endif
 
 // ---- kv_cache_write_batched (Effort 26 T0: batched-prefill twin) ------------
 // Batched twin of kv_cache_write over T prompt tokens. k_src/v_src token-major
@@ -26461,8 +26495,10 @@ extern "C" __global__ void qwen4_mtp_input_rows(const float* __restrict__ emb, c
 // keeps the n_top blocks with the highest sum over indexer heads of
 // relu(q_h . pooled), plus its own incomplete block (the reference implementation's qwen4exp).
 // `ring`: rows of raw keys, position p at row p % ring (Qsa.ring): a key is
-// read only to pool the block it completes.
-struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring; };
+// read only to pool the block it completes. `shift`: what a rotary position is
+// ahead of the place in the cache (ZincTurnText); for qwen4_qsa_pool_pictures,
+// what to add to a place for its entry in the table.
+struct QsaKeyPush { unsigned dim, base, T, g0, kpool, rope_half; float eps; unsigned ring, shift; };
 
 // raw[(base + t) % ring] = half(k[t]). grid = T, block = dim.
 __device__ __forceinline__ void zinc_qsa_store_key(const float* k, half* raw, const unsigned t, const QsaKeyPush& pc) {
@@ -26474,11 +26510,12 @@ extern "C" __global__ void qwen4_qsa_store_keys(const float* k, half* raw, QsaKe
 }
 
 // Indexer queries in place: RMS norm of each head with w, then NEOX RoPE at
-// position base + t over the first 2 * rope_half values. grid = (heads, T),
-// block = dim (a multiple of 32, at most 256).
+// the rotary position base + t over the first 2 * rope_half values. grid =
+// (heads, T), block = dim (a multiple of 32, at most 256).
 struct QsaQPush { unsigned dim, base, rope_half; float eps; };
-// One head qh of the token at `position`.
-__device__ __forceinline__ void zinc_qsa_q_head(float* qh, const float* w, const float* inv_freq, const unsigned position,
+// One head qh of a token, rotated by `turn`.
+template <typename Turn>
+__device__ __forceinline__ void zinc_qsa_q_head(float* qh, const float* w, const float* inv_freq, const Turn turn,
                                                 const QsaQPush& pc) {
     __shared__ float v[256];
     const unsigned d = threadIdx.x;
@@ -26490,31 +26527,31 @@ __device__ __forceinline__ void zinc_qsa_q_head(float* qh, const float* w, const
     float y = v[d];
     if (d < 2u * pc.rope_half) {
         const unsigned i = d < pc.rope_half ? d : d - pc.rope_half;
-        const float theta = (float)position * inv_freq[i];
+        const float theta = turn(i) * inv_freq[i];
         const float ct = cosf(theta), st = sinf(theta);
         y = d < pc.rope_half ? v[d] * ct - v[d + pc.rope_half] * st : v[d - pc.rope_half] * st + v[d] * ct;
     }
     qh[d] = y;
 }
 extern "C" __global__ void qwen4_qsa_q(float* q, const float* w, const float* inv_freq, QsaQPush pc) {
-    zinc_qsa_q_head(q + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * pc.dim, w, inv_freq, pc.base + blockIdx.y, pc);
+    zinc_qsa_q_head(q + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * pc.dim, w, inv_freq, ZincTurnText{ pc.base + blockIdx.y }, pc);
 }
 // One decode token's query heads (qwen4_qsa_q's blocks) and, in block
 // `heads`, its key's store (qwen4_qsa_store_keys's block): disjoint writes,
 // one launch. grid = heads + 1, block = dim.
 struct QsaQStorePush { QsaQPush q; QsaKeyPush key; unsigned heads; };
 extern "C" __global__ void qwen4_qsa_q_store(float* q, const float* w, const float* inv_freq, const float* k, half* raw, QsaQStorePush pc) {
-    if (blockIdx.x < pc.heads) zinc_qsa_q_head(q + (size_t)blockIdx.x * pc.q.dim, w, inv_freq, pc.q.base, pc.q);
+    if (blockIdx.x < pc.heads) zinc_qsa_q_head(q + (size_t)blockIdx.x * pc.q.dim, w, inv_freq, ZincTurnText{ pc.q.base }, pc.q);
     else zinc_qsa_store_key(k, raw, 0u, pc.key);
 }
 
-// Pool block g0 + blockIdx.x (NEOX RoPE over the first 2 * rope_half values).
-// grid = blocks, block = dim (a multiple of 32, at most 256). With FRESH the
-// keys of positions from pc.base on are not stored yet: they come from k, as
-// zinc_qsa_store_key rounds them.
-template <bool FRESH = false>
+// Pool block g0 + blockIdx.x (NEOX RoPE over the first 2 * rope_half values),
+// rotated as the block's first token by `turn`. grid = blocks, block = dim (a
+// multiple of 32, at most 256). With FRESH the keys of positions from pc.base
+// on are not stored yet: they come from k, as zinc_qsa_store_key rounds them.
+template <bool FRESH = false, typename Turn>
 __device__ __forceinline__ void zinc_qsa_pool_block(const half* raw, half* pooled, const float* w, const float* inv_freq,
-                                                    const unsigned g, const QsaKeyPush& pc, const float* k = nullptr) {
+                                                    const unsigned g, const QsaKeyPush& pc, const Turn turn, const float* k = nullptr) {
     __shared__ float v[256];
     const unsigned d = threadIdx.x;
     const size_t first = (size_t)g * pc.kpool;
@@ -26538,15 +26575,31 @@ __device__ __forceinline__ void zinc_qsa_pool_block(const half* raw, half* poole
     float y = v[d];
     if (d < 2u * pc.rope_half) {
         const unsigned i = d < pc.rope_half ? d : d - pc.rope_half;
-        const float theta = (float)first * inv_freq[i];
+        const float theta = turn(i) * inv_freq[i];
         const float ct = cosf(theta), st = sinf(theta);
         y = d < pc.rope_half ? v[d] * ct - v[d + pc.rope_half] * st : v[d - pc.rope_half] * st + v[d] * ct;
     }
     pooled[(size_t)g * pc.dim + d] = __float2half_rn(y);
 }
-extern "C" __global__ void qwen4_qsa_pool(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaKeyPush pc) {
-    zinc_qsa_pool_block(raw, pooled, w, inv_freq, pc.g0 + blockIdx.x, pc);
+// The turn of text block g.
+__device__ __forceinline__ ZincTurnText zinc_qsa_block_turn(const unsigned g, const QsaKeyPush& pc) {
+    return ZincTurnText{ g * pc.kpool + pc.shift };
 }
+extern "C" __global__ void qwen4_qsa_pool(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaKeyPush pc) {
+    const unsigned g = pc.g0 + blockIdx.x;
+    zinc_qsa_pool_block(raw, pooled, w, inv_freq, g, pc, zinc_qsa_block_turn(g, pc));
+}
+#if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
+// qwen4_qsa_q and qwen4_qsa_pool for a prompt chunk with pictures: token t
+// turns by entry base + t of `at`, a block by its first token's.
+extern "C" __global__ void qwen4_qsa_q_pictures(float* q, const float* w, const float* inv_freq, const uint4* at, QsaQPush pc) {
+    zinc_qsa_q_head(q + ((size_t)blockIdx.y * gridDim.x + blockIdx.x) * pc.dim, w, inv_freq, ZincTurnPicture{ at[pc.base + blockIdx.y] }, pc);
+}
+extern "C" __global__ void qwen4_qsa_pool_pictures(const half* raw, half* pooled, const float* w, const float* inv_freq, const uint4* at, QsaKeyPush pc) {
+    const unsigned g = pc.g0 + blockIdx.x;
+    zinc_qsa_pool_block(raw, pooled, w, inv_freq, g, pc, ZincTurnPicture{ at[g * pc.kpool + pc.shift] });
+}
+#endif
 
 // scores[(t - t0) * stride + g] = scale * sum_h relu(q[t, h] . pooled[g]) for the
 // complete blocks g < (base + t + 1) / kpool of tokens with more than n_top of them.
@@ -27049,12 +27102,13 @@ extern "C" __global__ void qwen4_qsa_early_norm(float* q, const float* q_norm, c
     k = zinc_after_wait(k);
     const unsigned b = blockIdx.x, qn = pc.heads * pc.key.T;
     if (b < qn) {
-        const QsaQPush qp = {pc.key.dim, pc.key.base, pc.key.rope_half, pc.key.eps};
-        zinc_qsa_q_head(zinc_after_wait(q) + (size_t)b * qp.dim, q_norm, inv_freq, qp.base + b / pc.heads, qp);
+        const QsaQPush qp = {pc.key.dim, pc.key.base + pc.key.shift, pc.key.rope_half, pc.key.eps};
+        zinc_qsa_q_head(zinc_after_wait(q) + (size_t)b * qp.dim, q_norm, inv_freq, ZincTurnText{ qp.base + b / pc.heads }, qp);
     } else if (b - qn < pc.key.T) {
         zinc_qsa_store_key(k, raw, b - qn, pc.key);
     } else {
-        zinc_qsa_pool_block<true>(raw, pooled, k_norm, inv_freq, pc.key.g0 + (b - qn - pc.key.T), pc.key, k);
+        const unsigned g = pc.key.g0 + (b - qn - pc.key.T);
+        zinc_qsa_pool_block<true>(raw, pooled, k_norm, inv_freq, g, pc.key, zinc_qsa_block_turn(g, pc.key), k);
     }
     zinc_chain_signal(chain);
 }
@@ -27864,13 +27918,14 @@ extern "C" __global__ void qwen4_qsa_store_keys_rows(const float* k, half* raw, 
 extern "C" __global__ void qwen4_qsa_pool_rows(const half* raw, half* pooled, const float* w, const float* inv_freq, QsaRowsPush pc) {
     const unsigned i = blockIdx.x, pos = pc.t.pos[i];
     if ((pos + 1u) % pc.key.kpool != 0u) return;
+    const unsigned g = pos / pc.key.kpool;
     zinc_qsa_pool_block(raw + (size_t)pc.t.slot[i] * pc.raw_stride, pooled + (size_t)pc.t.slot[i] * pc.pooled_stride, w,
-                        inv_freq, pos / pc.key.kpool, pc.key);
+                        inv_freq, g, pc.key, ZincTurnText{ g * pc.key.kpool + pc.t.shift[i] });
 }
 // grid = (heads, entries), block = dim.
 extern "C" __global__ void qwen4_qsa_q_rows(float* q, const float* w, const float* inv_freq, QsaRowsPush pc) {
     const unsigned i = blockIdx.y;
-    zinc_qsa_q_head(q + ((size_t)pc.t.row[i] * gridDim.x + blockIdx.x) * pc.q.dim, w, inv_freq, pc.t.pos[i], pc.q);
+    zinc_qsa_q_head(q + ((size_t)pc.t.row[i] * gridDim.x + blockIdx.x) * pc.q.dim, w, inv_freq, ZincTurnText{ pc.t.pos[i] + pc.t.shift[i] }, pc.q);
 }
 // grid = (ceil(most blocks / 32), entries), block 256.
 extern "C" __global__ void qwen4_qsa_score_rows(const float* q, const half* pooled, float* scores, QsaRowsPush pc) {
@@ -28665,12 +28720,15 @@ extern "C" __global__ void qwen4_qsa_attention_q8kv() {}
 // attention: grid = (kv_heads, ceil(T / 16)), a KV head and tile a block of 256.
 // Both need head_dim == 256, rope_dim == 64, kv_heads == 2, heads == 16, blocks
 // of 4 keys, the default scale 1 / 16, and a device with WMMA for gfx12.
-struct AttnFrontKvPush { float eps; unsigned position; };
+// Token t stands at position + t in the cache and turns to the rotary position
+// `shift` ahead of it, or with pictures by entry position + t + shift of `at`.
+struct AttnFrontKvPush { float eps; unsigned position, shift; };
 struct QsaAttnFusedPush { QsaAttnPush a; float eps; };
 #if defined(ZINC_ROCM) && !defined(ZINC_INTEL)
-extern "C" __global__ __launch_bounds__(256) void qwen4_attn_front_kv_q8(
+template <typename Turn>
+__device__ __forceinline__ void zinc_qwen4_attn_front_kv_q8(
     const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ wk, const float* __restrict__ inv_freq,
-    float2* __restrict__ turn, ZincKvQ8* __restrict__ kd, ZincKvQ8* __restrict__ vd, AttnFrontKvPush pc) {
+    float2* __restrict__ turn, ZincKvQ8* __restrict__ kd, ZincKvQ8* __restrict__ vd, const AttnFrontKvPush& pc, const Turn by) {
     const unsigned t = blockIdx.y, h = blockIdx.x & 1u, warp = threadIdx.x >> 5, i = threadIdx.x;
     const size_t row = (size_t)t * 512u + h * 256u, cache = ((size_t)pc.position + t) * 16u + h * 8u;
     if (blockIdx.x >= 2u) {
@@ -28692,13 +28750,23 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_attn_front_kv_q8(
     __syncthreads();
     if (i < 32u) {
         // The fused forms qwen_norm_rope_qkv_q8's rotation compiles to.
-        const float a = sh[i], b = sh[i + 32u], theta = (float)(pc.position + t) * inv_freq[i], c = cosf(theta), s = sinf(theta);
+        const float a = sh[i], b = sh[i + 32u], theta = by(i) * inv_freq[i], c = cosf(theta), s = sinf(theta);
         sh[i] = __fmaf_rn(a, c, -(b * s));
         sh[i + 32u] = __fmaf_rn(b, c, a * s);
         if (h == 0u) turn[(size_t)t * 32u + i] = make_float2(c, s);
     }
     __syncthreads();
     zinc_kv_quantize(sh + warp * 32u, kd + cache + warp);
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_attn_front_kv_q8(
+    const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ wk, const float* __restrict__ inv_freq,
+    float2* __restrict__ turn, ZincKvQ8* __restrict__ kd, ZincKvQ8* __restrict__ vd, AttnFrontKvPush pc) {
+    zinc_qwen4_attn_front_kv_q8(k, v, wk, inv_freq, turn, kd, vd, pc, ZincTurnText{ pc.position + blockIdx.y + pc.shift });
+}
+extern "C" __global__ __launch_bounds__(256) void qwen4_attn_front_kv_q8_pictures(
+    const float* __restrict__ k, const float* __restrict__ v, const float* __restrict__ wk, const float* __restrict__ inv_freq,
+    float2* __restrict__ turn, ZincKvQ8* __restrict__ kd, ZincKvQ8* __restrict__ vd, const uint4* __restrict__ at, AttnFrontKvPush pc) {
+    zinc_qwen4_attn_front_kv_q8(k, v, wk, inv_freq, turn, kd, vd, pc, ZincTurnPicture{ at[pc.position + blockIdx.y + pc.shift] });
 }
 
 // The attention's loop. It does zinc_qsa_attention<true, 2u>'s arithmetic in the

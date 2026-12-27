@@ -14,7 +14,7 @@ const log = std.log.scoped(.cuda_buffer);
 /// allocation after this point is one that was not, and it can fail where it
 /// would have fit before the cache filled: `createBuffer` and
 /// `createBufferStaged` then log a warning for soak runs to find. Weight-cache
-/// inserts use `createCacheBuffer`, which does not.
+/// inserts and pictures use `createCacheBuffer`, which does not.
 pub var weight_cache_refused: bool = false;
 
 /// CUDA device buffer handle plus optional pinned-host staging mirror.
@@ -48,8 +48,9 @@ pub fn createBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
     return createCacheBuffer(ctx, size);
 }
 
-/// `createBuffer` for a weight-cache insert, without the late-allocation
-/// warning (see `weight_cache_refused`).
+/// `createBuffer` for a weight-cache insert, or for a caller that makes room
+/// when the device has none: without the late-allocation warning (see
+/// `weight_cache_refused`).
 pub fn createCacheBuffer(ctx: ?*shim.CudaCtx, size: usize) !CudaBuffer {
     const handle = shim.cuda_create_buffer(ctx, size);
     if (handle == null) return error.CudaBufferAllocFailed;

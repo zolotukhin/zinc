@@ -1258,7 +1258,7 @@ const ContentBlock = struct {
     }
 
     fn picture(self: ContentBlock) request_pictures.Part {
-        return .{ .url = self.image_url.url, .low = std.mem.eql(u8, self.image_url.detail orelse self.detail orelse "", "low") };
+        return .{ .url = self.image_url.url, .detail = .of(self.image_url.detail orelse self.detail) };
     }
 };
 
@@ -2459,26 +2459,31 @@ pub fn prepareChatForTokenizer(parsed: *ParsedChatRequest, tokenizer: *const tok
     parsed.contents = contents;
 }
 
-/// Put the results of parallel calls in the order of the calls. Qwen4's tool
-/// turn names no function, so its place says which call it answers. As in the
-/// template, results stay as sent when one of them answers no call of the
-/// assistant turn before them.
+/// Put the results of parallel calls, and the pictures in them, in the order of
+/// the calls. Qwen4's tool turn names no function, so its place says which call
+/// it answers. As in the template, results stay as sent when one of them answers
+/// no call of the assistant turn before them.
 fn orderToolResults(parsed: *ParsedChatRequest) !void {
     const a = parsed.arena.allocator();
     const messages = parsed.parsed.value.messages;
     const contents = try a.dupe([]const u8, parsed.contents);
+    const pictures = try a.dupe(request_pictures.Part, parsed.pictures);
     var calls: []const HistoricalToolCall = &.{};
-    var results: std.ArrayList(struct { call: ?usize, content: []const u8 }) = .empty;
+    var results: std.ArrayList(struct { call: ?usize, content: Content }) = .empty;
     var turn: usize = @intFromBool(parsed.injected_default_system);
+    var pictured: usize = 0; // pictures in the turns before the results
     for (messages, 0..) |message, index| {
         if (!isTurn(message)) continue;
         turn += 1;
         if (std.mem.eql(u8, message.role, "assistant")) calls = message.tool_calls;
-        if (!std.mem.eql(u8, message.role, "tool")) continue;
+        if (!std.mem.eql(u8, message.role, "tool")) {
+            pictured += message.content.pictures.len;
+            continue;
+        }
         const call = for (calls, 0..) |call, i| {
             if (std.mem.eql(u8, call.id, message.tool_call_id)) break i;
         } else null;
-        try results.append(a, .{ .call = call, .content = message.content.text });
+        try results.append(a, .{ .call = call, .content = message.content });
         const more = for (messages[index + 1 ..]) |following| {
             if (isTurn(following)) break std.mem.eql(u8, following.role, "tool");
         } else false;
@@ -2491,10 +2496,15 @@ fn orderToolResults(parsed: *ParsedChatRequest) !void {
                 return x.call.? < y.call.?;
             }
         }.before);
-        for (results.items, contents[turn - results.items.len ..][0..results.items.len]) |result, *content| content.* = result.content;
+        for (results.items, contents[turn - results.items.len ..][0..results.items.len]) |result, *content| {
+            content.* = result.content.text;
+            @memcpy(pictures[pictured..][0..result.content.pictures.len], result.content.pictures);
+            pictured += result.content.pictures.len;
+        }
         results.clearRetainingCapacity();
     }
     parsed.contents = contents;
+    parsed.pictures = pictures;
 }
 
 /// Combines the built-in template/leak stop strings with a request's
@@ -7223,6 +7233,32 @@ test "Qwen4 tools, calls and results read as in its chat template" {
     }
 }
 
+test "Qwen4 gets the pictures of parallel tool results in the order of their calls" {
+    const a = std.testing.allocator;
+    var tok = makeTestTokenizer("{{- '<|im_start|>system\\n' + 'Reasoning effort is set to ' + effort + '.' -}} {%- if enable_thinking %} <function= <tool_call>");
+    defer tok.token_to_id.deinit();
+    const body = try std.mem.concat(a, u8, &.{
+        "{\"messages\":[",                                                                                                                      picturesOf("user", "", &.{"0"}),
+        "{\"role\":\"assistant\",\"tool_calls\":[{\"id\":\"a\",\"function\":{\"name\":\"f\"}},{\"id\":\"b\",\"function\":{\"name\":\"f\"}}]},", picturesOf("tool", "b", &.{"3"}),
+        picturesOf("tool", "a", &.{ "1", "2" }),                                                                                                picturesOf("user", "", &.{"4"}),
+        "{\"role\":\"user\",\"content\":\"v\"}]}",
+    });
+    defer a.free(body);
+    var parsed = try parseChatRequest(a, body);
+    defer parsed.deinit();
+    try prepareChatForTokenizer(&parsed, &tok);
+    for (parsed.contents[parsed.contents.len - 4 ..], [_][]const u8{ "\xff\xff", "\xff", "\xff", "v" }) |content, want| try std.testing.expectEqualStrings(want, content);
+    try std.testing.expectEqual(5, parsed.pictures.len);
+    for (parsed.pictures, "01234") |picture, want| try std.testing.expectEqualStrings(&.{want}, picture.url);
+}
+
+/// The JSON of a message with pictures, and the comma behind it.
+fn picturesOf(comptime role: []const u8, comptime call: []const u8, comptime urls: []const []const u8) []const u8 {
+    comptime var blocks: []const u8 = "";
+    inline for (urls) |url| blocks = blocks ++ (if (blocks.len > 0) "," else "") ++ "{\"type\":\"image_url\",\"image_url\":{\"url\":\"" ++ url ++ "\"}}";
+    return "{\"role\":\"" ++ role ++ "\",\"tool_call_id\":\"" ++ call ++ "\",\"content\":[" ++ blocks ++ "]},";
+}
+
 test "parseChatRequest accepts content as a single text block array (OpenAI multimodal shape)" {
     const body =
         \\{"messages":[{"role":"user","content":[{"type":"text","text":"hello world"}]}]}
@@ -7270,9 +7306,9 @@ test "parseChatRequest marks the places of pictures and keeps them in order" {
     try std.testing.expectEqualStrings("a \xff b", parsed.contents[1]);
     try std.testing.expectEqualStrings("\xff\xffd", parsed.contents[3]);
     try std.testing.expectEqual(3, parsed.pictures.len);
-    for (parsed.pictures, [_][]const u8{ "data:1", "data:2", "data:3" }, [_]bool{ true, false, false }) |picture, url, low| {
+    for (parsed.pictures, [_][]const u8{ "data:1", "data:2", "data:3" }, [_]request_pictures.Detail{ .low, .high, .auto }) |picture, url, detail| {
         try std.testing.expectEqualStrings(url, picture.url);
-        try std.testing.expectEqual(low, picture.low);
+        try std.testing.expectEqual(detail, picture.detail);
     }
     // No client can write a mark itself.
     try std.testing.expectError(error.SyntaxError, parseChatRequest(std.testing.allocator, "{\"messages\":[{\"role\":\"user\",\"content\":\"\xff\"}]}"));

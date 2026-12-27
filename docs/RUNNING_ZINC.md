@@ -21,18 +21,19 @@ Stop this server before starting another ZINC command on the same GPU or port.
 Since 0.2.0, the composer shows the active context limit and,
 after a completed reply, the server-reported tokens used and percentage.
 
-With a model that [reads pictures](API.md#pictures), which is Muse Glimmer 1.5 on
-ROCm in builds after 0.6.0, the composer has a button to add some. You can also paste
-them or drop them on the page. The page keeps a chat's pictures in the browser and
+With a model that [reads pictures](API.md#pictures), in builds after 0.6.0 Qwen4
+35B-A3B and Muse Glimmer 1.5 on ROCm, the composer has a button to add some. You can
+also paste them or drop them on the page. The page keeps a chat's pictures in the browser and
 deletes them with **Clear chat**. Formats that the server does not read, such as
 WebP, are converted first.
 
 ### HIP browser chat
 
 HIP supports switching among installed models and unloading or reloading them.
-It streams responses, uses greedy sampling, and shows thinking and MTP controls
-when the active model advertises them. See [context and KV choices](ROCM.md#context-kv-cache-and-mtp)
-before increasing the window. Over SSH, use `--no-browser` and forward port 9090.
+It streams responses and shows thinking and MTP controls when the active model
+advertises them. Qwen4 answers at temperature 1, other models greedily. See
+[context and KV choices](ROCM.md#context-kv-cache-and-mtp) before increasing the
+window. Over SSH, use `--no-browser` and forward port 9090.
 
 ## Qwen4 35B-A3B on AMD RDNA4
 

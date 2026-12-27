@@ -60,6 +60,8 @@ const prompt_memory = @import("prompt_memory.zig");
 const prompt_store = @import("prompt_store.zig");
 const qwen4_draft_count = @import("qwen4_draft_count.zig");
 const qwen4_dflash = @import("qwen4_dflash.zig");
+const qwen4_pictures = @import("qwen4_pictures.zig");
+const isPicture = @import("prompt_pictures.zig").isPicture;
 const candidate_sampler = @import("candidate_sampler.zig");
 
 // ---- kernel push-constant structs (must byte-match kernels.cu) --------------
@@ -475,7 +477,7 @@ const QwenQkvPush = extern struct {
     kv_offset: u32,
 };
 /// qwen_norm_rope_qkv_q8's push (byte-match kernels.cu).
-const QwenQkvQ8Push = extern struct { head_dim: u32, eps: f32, rope_dim: u32, n_head: u32, n_kv_head: u32, position: u32 };
+const QwenQkvQ8Push = extern struct { head_dim: u32, eps: f32, rope_dim: u32, n_head: u32, n_kv_head: u32, position: u32, shift: u32 = 0 };
 /// qwen_norm_rope_qkv_rows' and qwen_norm_rope_qkv_q8_rows' pushes: Qwen4's
 /// slot rows' front-end, each row at its slot's cache, kv_stride bytes apart.
 const QwenQkvRowsPush = extern struct { pc: QwenQkvPush, kv_stride: u32, t: qwen4_cuda.SlotRows };
@@ -1562,12 +1564,16 @@ const Q4Mtp = struct {
     snap_rec: []CudaBuffer = &.{},
     snap_conv: []CudaBuffer = &.{},
 
-    /// Restart the history at a primed prompt.
-    fn resetHistory(self: *Q4Mtp, allocator: std.mem.Allocator, prompt: []const u32) void {
+    /// Restart the history at a primed prompt, whose pictures' tokens are all
+    /// `picture` in it: a draft copied from there must be of the vocabulary.
+    fn resetHistory(self: *Q4Mtp, allocator: std.mem.Allocator, prompt: []const u32, picture: u32) void {
         self.history.clearRetainingCapacity();
         self.history_ok = true;
         self.history.appendSlice(allocator, prompt) catch {
             self.history_ok = false;
+        };
+        for (self.history.items) |*id| if (isPicture(id.*)) {
+            id.* = picture;
         };
         self.lookup = .{};
         self.lookup_misses = 0;
@@ -3199,6 +3205,8 @@ pub const ForwardCuda = struct {
     slot_ctx: u32 = 0,
     /// Qwen4's state for more than one request slot; null with one.
     q4_slots: ?*Q4Slots = null,
+    /// The pictures in Qwen4's prompts, and what they do to its positions.
+    pictures: ?qwen4_pictures.Pictures = null,
     /// The rows of the Qwen4 multi-slot pass in flight, with views of each
     /// row's scratch; empty outside `q4DecodeRows`. Non-empty, the batched
     /// layers run each row's per-sequence work on its own slot.
@@ -4125,6 +4133,8 @@ pub const ForwardCuda = struct {
 
         if (model.config.architecture == .qwen4) {
             self.q4 = try qwen4_cuda.State.init(allocator, &init_guard, model, src.ptr, max_ctx, kv_format == .q8);
+            if (reads_pictures and d.n_embd == qwen4_pictures.width)
+                self.pictures = .{ .allocator = allocator, .ctx = ctx, .path = model.vision_path, .block = @max(1, self.q4.?.layout.compress_ratio) };
             if (slots_share) {
                 // Any row of a slot may move to system memory.
                 try self.q4.?.stageFar(&init_guard, allocator, 0, slot_far_blocks);
@@ -4482,6 +4492,7 @@ pub const ForwardCuda = struct {
         self.freePrompts();
         if (self.prompt_cache) |*cache| cache.deinit(a);
         if (self.dflash) |*df| df.deinit();
+        if (self.pictures) |*p| p.deinit();
         if (self.mtp) |*state| state.deinit(a);
         if (self.q4) |*state| state.deinit(a);
         if (self.fitq) |*scratch| scratch.deinit();
@@ -4918,7 +4929,7 @@ pub const ForwardCuda = struct {
             if (!together or sd.waiting() > 1) try self.drainSlotBacklog(r.slot);
             self.host_tok_rows[n] = tokens[row];
             rows[n] = .{ .slot = r.slot, .pos = r.position() };
-            before.add(n, r.slot, sd.waiting());
+            before.add(n, r.slot, sd.waiting(), 0);
             vocab[n] = sd.vocabAt(r.prompt_len, r.output);
             n += 1;
         }
@@ -4930,7 +4941,7 @@ pub const ForwardCuda = struct {
             } else unreachable;
             self.host_tok_rows[n] = output[output.len - 2];
             rows[n] = .{ .slot = row.slot, .pos = row.pos - 1 };
-            before.add(n, row.slot, 0);
+            before.add(n, row.slot, 0, 0);
             n += 1;
         };
         buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(self.host_tok_rows[0..n]));
@@ -5185,7 +5196,7 @@ pub const ForwardCuda = struct {
         if (is_rocm) self.moe_tc_min_t = 16;
 
         switch (src) {
-            .host => |tokens| try self.uploadEmbeddings(tokens, &b.hidden, .synced),
+            .host => |tokens| try self.uploadEmbeddings(tokens, 0, &b.hidden, .synced),
             .previous => {
                 const push = EmbedPush{ .K = d.n_embd, .vocab = d.vocab };
                 var cmd = try command.beginCommand(ctx);
@@ -5267,7 +5278,7 @@ pub const ForwardCuda = struct {
         for (self.q4_rows, tokens, 0..) |row, token, r| {
             const at = dr.slot[row.slot].keep(row.pos) orelse continue;
             push.id[push.t.n] = token;
-            push.t.add(@intCast(r), row.slot, at);
+            push.t.add(@intCast(r), row.slot, at, 0);
         }
         if (push.t.n > 0) self.q4.?.keepRowsDispatch(cmd, sc, &dr.rows, &dr.ids, &push);
     }
@@ -5374,7 +5385,7 @@ pub const ForwardCuda = struct {
             const bit = @as(u32, 1) << @intCast(row.slot);
             if (r > 0 and self.q4_rows[r - 1].slot == row.slot) {
                 t.pos[t.n - 1] += 1;
-            } else if (seen & bit == 0) t.add(@intCast(r), row.slot, 1) else break false;
+            } else if (seen & bit == 0) t.add(@intCast(r), row.slot, 1, 0) else break false;
             seen |= bit;
         } else true;
         const s = self.q4_slots.?;
@@ -6184,6 +6195,7 @@ pub const ForwardCuda = struct {
     /// (waitPending) so the ring is freed each token; bit-identical generation.
     pub fn prefillStep(self: *ForwardCuda, token: u32, pos: u32) !void {
         const ctx = self.ctx;
+        if (isPicture(token)) return error.PicturesUnavailable; // only prefillBatched has their rows
         try self.settleSsmRollback();
         self.model.dequantEmbeddingRow(token, self.host_embed);
         buffer.upload(ctx, &self.hidden, std.mem.sliceAsBytes(self.host_embed));
@@ -6198,6 +6210,9 @@ pub const ForwardCuda = struct {
 
     pub fn prefillBatched(self: *ForwardCuda, tokens: []const u32) !u32 {
         if (tokens.len == 0 or tokens.len > self.max_ctx) return error.InvalidPromptLength;
+        // Decode turns its tokens as text, and with them the indexer block
+        // that the first one completes.
+        if (self.pictures) |*p| if (!p.endsInText(self.activeSlot(), @intCast(tokens.len))) return error.PictureAtPromptEnd;
         self.directLaunches(false);
         try self.settleSsmRollback();
         self.slot_decode_q8_allowed = true;
@@ -6274,6 +6289,7 @@ pub const ForwardCuda = struct {
             const span = self.spanChunks((if (share and start < shared) shared else tokens.len) - start, chunk);
             if (comptime is_rocm and !is_level_zero) if (span > 1) {
                 const end = @min(tokens.len, start + span * chunk);
+                try self.readPictures(@intCast(start), @intCast(end));
                 next = try self.prefillSpan(tokens, start, end - start, chunk, if (cache_on and checkpoint > start and checkpoint <= end and (checkpoint - start) % chunk == 0) checkpoint - start else 0, prime_chunks);
                 if (share and end == shared) {
                     try self.checkpointPrompt(tokens[0..end]);
@@ -6283,6 +6299,7 @@ pub const ForwardCuda = struct {
                 continue;
             };
             const end = @min(tokens.len, start + chunk);
+            try self.readPictures(@intCast(start), @intCast(end));
             if (self.dflash) |*df| df.openPrompt(@intCast(start), @intCast(end - start), @intCast(tokens.len));
             next = try self.prefillBatchedRange(tokens[start..end], @intCast(start), end == tokens.len);
             if (prime_chunks) {
@@ -6296,6 +6313,94 @@ pub const ForwardCuda = struct {
             start = end;
         }
         return next;
+    }
+
+    // ---- pictures (Qwen4) ---------------------------------------------------
+
+    /// Only the ROCm module has the kernels for them.
+    const reads_pictures = is_rocm and !is_level_zero;
+
+    /// Why Qwen4 reads no pictures, or null if it does.
+    pub fn picturesUnavailableReason(self: *const ForwardCuda) ?[]const u8 {
+        const p = if (self.pictures) |*p| p else return "Qwen4 reads pictures only with ZINC's ROCm build.";
+        if (p.path != null) return null;
+        return "Qwen4's picture encoder is not installed. `zinc model pull qwen4-35b-a3b-q4k-m` adds it to the managed model; for other files, ZINC_VISION_FILE names it.";
+    }
+
+    /// `slot` reads another prompt next, with these pictures in it. The
+    /// positions behind them stay with the slot as long as it goes on with the
+    /// text; the pictures themselves are needed until `closePictures`.
+    pub fn openPictures(self: *ForwardCuda, slot: u32, of_prompt: []const qwen4_pictures.Picture) !void {
+        const p = if (self.pictures) |*p| p else return if (of_prompt.len > 0) error.PicturesUnavailable else {};
+        try p.open(slot, of_prompt);
+        if (self.q4.?.ple) |*ple| ple.picture = p.token;
+    }
+
+    /// The prompt in `slot` is read, or given up.
+    pub fn closePictures(self: *ForwardCuda, slot: u32) void {
+        if (self.pictures) |*p| p.close(slot);
+    }
+
+    /// What a picture's tokens are where the model looks at words.
+    fn pictureToken(self: *const ForwardCuda) u32 {
+        return if (self.pictures) |*p| p.token else 0;
+    }
+
+    /// Have the rows of the pictures in the prompt from place `from` up to `end`.
+    /// Between two chunks of a prompt nothing is in their scratch memory: on a
+    /// full card, a large picture takes that, and then the weight cache's.
+    fn readPictures(self: *ForwardCuda, from: u32, end: u32) !void {
+        if (comptime !reads_pictures) return;
+        const p = if (self.pictures) |*p| p else return;
+        const slot = self.activeSlot();
+        if (!p.missing(slot, from, end)) return;
+        self.waitPending();
+        defer _ = shim.rocm_direct_launches(self.ctx, 0); // the encoder's go to the shim's own queue
+        var tries: u32 = 0;
+        while (true) : (tries += 1) {
+            p.encode(slot, from, end) catch |err| {
+                if (err != error.CudaBufferAllocFailed) return err;
+                if (tries == 0) {
+                    self.freeBatch();
+                    self.q4.?.freeBatchScratch();
+                } else if (tries > 1 or !self.evictWeightCache()) return err;
+                continue;
+            };
+            break;
+        }
+        try self.checkExecution();
+    }
+
+    /// Have the positions of the places from `base` up to `end` where the
+    /// kernels for pictures read them, if pictures are among them.
+    fn stageTurns(self: *ForwardCuda, base: u32, end: u32) !void {
+        const p = if (self.pictures) |*p| p else return;
+        const slot = self.activeSlot();
+        if (!p.needsStage(slot, base, end)) return;
+        self.waitPending(); // launches before this may read what it replaces
+        try p.stage(slot, base, end);
+    }
+
+    /// The request slot whose text prefill and decode go on with.
+    fn activeSlot(self: *const ForwardCuda) u32 {
+        return if (self.q4_slots) |s| s.active else 0;
+    }
+
+    /// What the rotary position of the token at `pos` in `slot`'s text is ahead
+    /// of it (Turn.shift).
+    fn shiftAt(self: *const ForwardCuda, slot: u32, pos: u32) u32 {
+        return if (self.pictures) |*p| p.shiftAt(slot, pos) else 0;
+    }
+
+    /// How the token that decode runs at `pos` is turned.
+    fn ropeAt(self: *const ForwardCuda, pos: u32) qwen4_cuda.Rope {
+        return .{ .inv_freq = &self.inv_freq, .dim = self.d.rope_dim, .turn = .{ .shift = self.shiftAt(self.activeSlot(), pos) } };
+    }
+
+    /// How the `T` tokens from `base` on are turned, of which some may be
+    /// pictures' (stageTurns).
+    fn ropeOver(self: *const ForwardCuda, base: u32, T: u32) !qwen4_cuda.Rope {
+        return .{ .inv_freq = &self.inv_freq, .dim = self.d.rope_dim, .turn = if (self.pictures) |*p| try p.turn(self.activeSlot(), base, base + T) else .{} };
     }
 
     /// Whether a prompt leaves a checkpoint, from which the conversation's next
@@ -6451,7 +6556,7 @@ pub const ForwardCuda = struct {
         cache.force_block = state.force_block;
         cache.mtp_primed = state.mtp_primed;
         // The PLE hashes each token with those before it.
-        if (self.q4) |*st| if (st.ple) |*p| @memcpy(p.tokens[0..own.len], own);
+        if (self.q4) |*st| if (st.ple) |*p| p.record(own, 0);
         cache.valid = true;
     }
 
@@ -6855,6 +6960,7 @@ pub const ForwardCuda = struct {
         defer slots.in_span = false;
         const tick = slots.next_tick;
         slots.next_tick +%= @intCast(len);
+        try self.stageTurns(@intCast(base), @intCast(base + len));
 
         {
             var cmd = try command.beginCommand(self.ctx);
@@ -6872,7 +6978,7 @@ pub const ForwardCuda = struct {
             // The previous chunk's token ids are read from the same staging.
             if (c > 0) self.waitPending();
             sc.res = r;
-            try self.uploadEmbeddings(part.tokens, &b.hidden, .synced);
+            try self.uploadEmbeddings(part.tokens, part.base, &b.hidden, .synced);
             var cmd = try command.beginCommand(self.ctx);
             st.initDispatch(&cmd, sc, @intCast(part.tokens.len), &b.hidden);
             self.submit(cmd);
@@ -6976,7 +7082,8 @@ pub const ForwardCuda = struct {
         if (self.q4) |*state| {
             // The PLE rows are gathered later, before the PLE layer, while
             // the GPU runs the layers ahead of it.
-            try self.uploadEmbeddings(tokens, &b.hidden, .synced);
+            try self.stageTurns(base_position, base_position + T);
+            try self.uploadEmbeddings(tokens, base_position, &b.hidden, .synced);
             const sc = try state.batchScratch(ctx, T);
             var cmd = try command.beginCommand(ctx);
             state.initDispatch(&cmd, sc, T, &b.hidden);
@@ -6986,7 +7093,7 @@ pub const ForwardCuda = struct {
             // dequantEmbeddingRow), else the host rows on a few threads.
             // Every caller here drains the stream before returning (`drain`),
             // as the staging requires.
-            try self.uploadEmbeddings(tokens, &b.hidden, .synced);
+            try self.uploadEmbeddings(tokens, base_position, &b.hidden, .synced);
         }
 
         var L: u32 = 0;
@@ -7330,7 +7437,7 @@ pub const ForwardCuda = struct {
         // They follow one request's tokens: maybe another slot's, or without
         // those that passes of several slots decoded since.
         if (dr.history_slot != slot or dr.history_len != pos) {
-            q.resetHistory(self.allocator, prompt);
+            q.resetHistory(self.allocator, prompt, self.pictureToken());
             if (q.history_ok) q.history.appendSlice(self.allocator, output[0 .. output.len - 1]) catch {
                 q.history_ok = false;
             };
@@ -7754,7 +7861,7 @@ pub const ForwardCuda = struct {
                 const dr = if (s.drafts) |*dr| dr else return false;
                 dr.slot[s.active] = .{ .ready = true, .covered = @intCast(prompt_tokens.len), .rows = 1, .vocab = m.draft_vocab };
                 dr.history_slot = null;
-            } else if (m.q4) |*q| q.resetHistory(self.allocator, prompt_tokens);
+            } else if (m.q4) |*q| q.resetHistory(self.allocator, prompt_tokens, self.pictureToken());
         }
         return primed;
     }
@@ -7837,7 +7944,7 @@ pub const ForwardCuda = struct {
         if (T > 1) try self.copyRangeDispatch(&cmd, &b.norm, 0, &b.o, width, (T - 1) * width);
         try self.copyRangeDispatch(&cmd, &b.norm, @as(usize, T - 1) * width, &state.h_input, 0, width);
         self.submit(cmd);
-        try self.uploadEmbeddings(prompt_tokens, &b.hidden, .synced);
+        try self.uploadEmbeddings(prompt_tokens, base_position, &b.hidden, .synced);
         try self.mtpCatchupRecord(T, base_position);
         buffer.download(self.ctx, &state.h_input, std.mem.sliceAsBytes(state.pending_h));
     }
@@ -8040,9 +8147,18 @@ pub const ForwardCuda = struct {
         catchup,
     };
 
-    /// Copy the embedding rows of `tokens` into `dst`. Up to `host_rows_cap`
-    /// tokens stage in pinned memory and copy asynchronously (see RowsUse).
-    fn uploadEmbeddings(self: *ForwardCuda, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
+    /// Copy the embedding rows of `tokens` into `dst`, and over those of
+    /// pictures the encoder's; the first token stands at `place` in the prompt
+    /// (which text does not need).
+    fn uploadEmbeddings(self: *ForwardCuda, tokens: []const u32, place: u32, dst: *const CudaBuffer, use: RowsUse) !void {
+        try self.uploadWords(tokens, dst, use);
+        if (self.pictures) |*p| try p.upload(self.activeSlot(), tokens, place, dst);
+    }
+
+    /// The rows of the vocabulary for `tokens`, any for a picture's. Up to
+    /// `host_rows_cap` tokens stage in pinned memory and copy asynchronously
+    /// (see RowsUse).
+    fn uploadWords(self: *ForwardCuda, tokens: []const u32, dst: *const CudaBuffer, use: RowsUse) !void {
         // One grid row per token.
         if (tokens.len <= 65535) if (self.embedRowsGather()) |g| return self.gatherEmbeddings(g, tokens, dst, use);
         const width: usize = self.d.n_embd;
@@ -8099,7 +8215,7 @@ pub const ForwardCuda = struct {
         if (T == 0) return;
         try self.ensureEmbedTokCap(T);
         const ids = self.host_tok_rows[@as(usize, @backingInt(use)) * self.embed_tok_cap ..][0..T];
-        @memcpy(ids, tokens);
+        for (ids, tokens) |*to, id| to.* = if (isPicture(id)) 0 else id;
         buffer.uploadAsync(self.ctx, &self.embed_tok_buf, std.mem.sliceAsBytes(ids));
         const push = EmbedPush{ .K = self.d.n_embd, .vocab = self.d.vocab };
         var cmd = try command.beginCommand(self.ctx);
@@ -8116,7 +8232,7 @@ pub const ForwardCuda = struct {
             out: []f32,
             width: usize,
             fn run(r: *const @This(), begin: usize, end: usize) void {
-                for (begin..end) |t| r.model.dequantEmbeddingRow(r.tokens[t], r.out[t * r.width ..][0..r.width]);
+                for (begin..end) |t| r.model.dequantEmbeddingRow(if (isPicture(r.tokens[t])) 0 else r.tokens[t], r.out[t * r.width ..][0..r.width]);
             }
         };
         const rows = Rows{ .model = model, .tokens = tokens, .out = out, .width = width };
@@ -8445,8 +8561,9 @@ pub const ForwardCuda = struct {
         }
         const b = &self.batch.?;
         if (sync) self.waitPending();
+        try self.stageTurns(base, base + T);
         switch (tokens) {
-            .host => |ids| try self.uploadEmbeddings(ids, &b.hidden, if (sync) .synced else .catchup),
+            .host => |ids| try self.uploadEmbeddings(ids, base, &b.hidden, if (sync) .synced else .catchup),
             .device => |t| {
                 const push = EmbedPush{ .K = d.n_embd, .vocab = d.vocab };
                 var embed = try command.beginCommand(self.ctx);
@@ -8868,10 +8985,12 @@ pub const ForwardCuda = struct {
         const qkv_multi = self.q4 != null and self.use_qkv_multi and self.use_spec_btok and (T >= 2 or kv_only) and T <= 8 and
             !norm_q8_ready and (kv_only or wq.info.type_ == .q8_0) and wk.info.type_ == .q8_0 and wv.info.type_ == .q8_0 and
             d.n_embd % 32 == 0 and (2 * d.q_dim) % 4 == 0 and d.kv_dim % 4 == 0;
+        // Slot rows have a position each (q4RowsFrontend).
+        const rope: qwen4_cuda.Rope = if (self.q4_rows.len == 0) try self.ropeOver(base_position, T) else .{ .inv_freq = &self.inv_freq, .dim = d.rope_dim };
         // Qwen4 QSA: index these tokens' keys and select blocks for the
         // tokens past the indexer budget. A short verify's indexer launches
         // beside the projections, ahead of them.
-        const indexed: ?bool = if (qkv_multi and self.q4_rows.len == 0) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim, kv_only) else null;
+        const indexed: ?bool = if (qkv_multi and self.q4_rows.len == 0) self.q4.?.qsaDispatchEarly(self, &cmd, L, &b.norm, T, base_position, rope, kv_only) else null;
         if (qkv_multi) {
             const mp = DmmvMultiPush{ .K = d.n_embd, .rows = if (kv_only) .{ 0, d.kv_dim, d.kv_dim, 0 } else .{ 2 * d.q_dim, d.kv_dim, d.kv_dim, 0 }, .types = .{ 0, 0, 0, 0 } };
             const w = [4]*const CudaBuffer{ &wq.gpu_buffer, &wk.gpu_buffer, &wv.gpu_buffer, &wv.gpu_buffer };
@@ -8921,7 +9040,7 @@ pub const ForwardCuda = struct {
         }
         // The indexer's K and Q projections read the attention's input, so
         // they are still in its act16 scope.
-        const qsa = indexed orelse if (self.q4) |*state| state.qsaDispatch(self, &cmd, L, &b.norm, T, base_position, &self.inv_freq, d.rope_dim, kv_only) else false;
+        const qsa = indexed orelse if (self.q4) |*state| state.qsaDispatch(self, &cmd, L, &b.norm, T, base_position, rope, kv_only) else false;
         self.endAct16Scope();
 
         // Effort 26 T0: batched attention inner — each of the per-token ops below
@@ -8935,15 +9054,18 @@ pub const ForwardCuda = struct {
         // Qwen4 prompt chunks take the same launch (ZINC_PREFILL_FUSED_ATTN=0
         // keeps the separate launches below): its norm, rotation and KV write
         // are theirs, value for value.
-        const fused_rows = if (self.capture_spec_state)
+        const fused_front = if (self.capture_spec_state)
             self.use_mtp_fused_attn
         else
             self.q4 != null and envFlag("ZINC_PREFILL_FUSED_ATTN", true);
+        // It has one position a token. A chunk with pictures takes the sparse
+        // attention below, which has a form for them, or the separate launches.
+        const fused_rows = fused_front and rope.turn.table == null;
         // A prompt chunk's sparse attention over the Q8 cache does the queries'
         // part of that launch itself, and the gate and the F16 rounding of what
         // the out projection reads (sparseAttentionFused, bit for bit the same).
         const sparse_shape = qwen4_cuda.AttnShape{ .head_dim = d.head_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .scale_bits = 0, .sink_offset = L * d.n_head };
-        const attn_fused = !kv_only and fused_rows and self.kv_format == .q8 and self.use_fused_attn_frontend_q8 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
+        const attn_fused = !kv_only and fused_front and self.kv_format == .q8 and self.use_fused_attn_frontend_q8 and T >= envU32("ZINC_QSA_SPARSE_ATTN_MIN_T", 16) and
             self.q4 != null and self.q4.?.fusedAttentionTakes(sparse_shape, d.rope_dim, T, base_position, qsa) and self.projReadsAct16Only(wo, d.n_embd, d.q_dim, T);
         if (attn_fused) {
             self.q4.?.sparseAttentionFused(&cmd, .{
@@ -8952,7 +9074,7 @@ pub const ForwardCuda = struct {
                 .v = &b.v,
                 .q_norm = &wqn.gpu_buffer,
                 .k_norm = &wkn.gpu_buffer,
-                .inv_freq = &self.inv_freq,
+                .rope = rope,
                 .turn = &b.q, // no launch writes the queries out
                 .cache_k = &self.kv_k[L],
                 .cache_v = &self.kv_v[L],
@@ -8966,13 +9088,13 @@ pub const ForwardCuda = struct {
                 .rope_dim = d.rope_dim,
                 .n_head = d.n_head,
                 .n_kv_head = d.n_kv_head,
-                .position = base_position,
+                .position = base_position +% rope.turn.shift,
                 .kv_offset = base_position * d.kv_dim,
             };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvPush), d.head_dim * @sizeOf(f32));
         } else if (!kv_only and fused_rows and self.use_fused_attn_frontend_q8) {
             // The same for the Q8 cache: one launch for the verify rows.
-            const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = base_position };
+            const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = base_position, .shift = rope.turn.shift };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8, .{ d.n_head + 2 * d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.qfull, &b.k, &b.v, &wqn.gpu_buffer, &wkn.gpu_buffer, &self.inv_freq, &b.q, &b.attn_gate, &self.kv_k[L], &self.kv_v[L] }, &qkv, @sizeOf(QwenQkvQ8Push), d.head_dim * @sizeOf(f32));
         } else {
             const rms_h = RmsPush{ .N = d.head_dim, .eps = d.rms_eps };
@@ -8985,12 +9107,8 @@ pub const ForwardCuda = struct {
             }
             cmd.dispatch(&self.pipes.rms_norm, .{ d.n_kv_head * T, 1, 1 }, .{ 256, 1, 1 }, &.{ &b.k, &wkn.gpu_buffer, &b.k }, &rms_h, @sizeOf(RmsPush), 0);
             // RoPE q/k over all T at their absolute positions.
-            if (!kv_only) {
-                const rope_q = RopeBatchPush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_head, .base_position = base_position, .freq_base_bits = 0, .attn_scale_bits = 0 };
-                cmd.dispatch(&self.pipes.rope_batched, .{ d.n_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.q, &b.q, &self.inv_freq }, &rope_q, @sizeOf(RopeBatchPush), 0);
-            }
-            const rope_k = RopeBatchPush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_kv_head, .base_position = base_position, .freq_base_bits = 0, .attn_scale_bits = 0 };
-            cmd.dispatch(&self.pipes.rope_batched, .{ d.n_kv_head, T, 1 }, .{ 256, 1, 1 }, &.{ &b.k, &b.k, &self.inv_freq }, &rope_k, @sizeOf(RopeBatchPush), 0);
+            if (!kv_only) self.ropeDispatch(&cmd, &b.q, d.n_head, T, base_position, rope);
+            self.ropeDispatch(&cmd, &b.k, d.n_kv_head, T, base_position, rope);
             // Write all T tokens' K/V into the cache at positions 0..T-1.
             const kvw = KvWriteBatchPush{ .kv_dim = d.kv_dim, .dst_base = base_position, .T = T };
             cmd.dispatch(&self.pipes.kv_cache_write_batched, .{ ceilDiv(d.kv_dim, 64), T, 1 }, .{ 64, 1, 1 }, &.{ &b.k, &self.kv_k[L], &b.v, &self.kv_v[L] }, &kvw, @sizeOf(KvWriteBatchPush), 0);
@@ -9057,6 +9175,16 @@ pub const ForwardCuda = struct {
         self.act16_ready = attn_fused;
         self.attentionLayerBatchedOut(&cmd, wo, T, b, gated);
         if (qsa and host_io.getenv("ZINC_QSA_DIAG") != null) self.qsaDiag(L, T, base_position);
+    }
+
+    /// Turn the `n_heads` heads of each of the `T` tokens in `x`, which stand
+    /// from `base` on.
+    fn ropeDispatch(self: *ForwardCuda, cmd: *command.CudaCommand, x: *const CudaBuffer, n_heads: u32, T: u32, base: u32, rope: qwen4_cuda.Rope) void {
+        const push = RopeBatchPush{ .stride = self.d.head_dim, .rope_dim = rope.dim, .n_heads = n_heads, .base_position = base +% rope.turn.shift, .freq_base_bits = 0, .attn_scale_bits = 0 };
+        const grid = [3]u32{ n_heads, T, 1 };
+        if (rope.turn.table) |at| {
+            cmd.dispatch(&self.q4.?.pipes.rope_pictures, grid, .{ 256, 1, 1 }, &.{ x, x, rope.inv_freq, at }, &push, @sizeOf(RopeBatchPush), 0);
+        } else cmd.dispatch(&self.pipes.rope_batched, grid, .{ 256, 1, 1 }, &.{ x, x, rope.inv_freq }, &push, @sizeOf(RopeBatchPush), 0);
     }
 
     /// The attention gate (unless the attention applied it: `gated`), the O
@@ -12980,6 +13108,7 @@ pub const ForwardCuda = struct {
         pos: u32,
     ) void {
         const d = self.d;
+        const shift = self.shiftAt(self.activeSlot(), pos);
         if (self.kv_format == .f32 and self.use_fused_attn_frontend) {
             const qkv = QwenQkvPush{
                 .head_dim = d.head_dim,
@@ -12987,7 +13116,7 @@ pub const ForwardCuda = struct {
                 .rope_dim = d.rope_dim,
                 .n_head = d.n_head,
                 .n_kv_head = d.n_kv_head,
-                .position = pos,
+                .position = pos +% shift,
                 .kv_offset = pos * d.kv_dim,
             };
             cmd.dispatch(
@@ -13002,7 +13131,7 @@ pub const ForwardCuda = struct {
             return;
         }
         if (self.use_fused_attn_frontend_q8) {
-            const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = pos };
+            const qkv = QwenQkvQ8Push{ .head_dim = d.head_dim, .eps = d.rms_eps, .rope_dim = d.rope_dim, .n_head = d.n_head, .n_kv_head = d.n_kv_head, .position = pos, .shift = shift };
             cmd.dispatch(&self.pipes.qwen_norm_rope_qkv_q8, .{ d.n_head + 2 * d.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.qfull_buf, &self.k_buf, &self.v_buf, wqn, wkn, &self.inv_freq, &self.q_buf, &self.gate_buf, kk, vv }, &qkv, @sizeOf(QwenQkvQ8Push), d.head_dim * @sizeOf(f32));
             return;
         }
@@ -13012,9 +13141,9 @@ pub const ForwardCuda = struct {
         const rms_h = RmsPush{ .N = d.head_dim, .eps = d.rms_eps };
         cmd.dispatch(&self.pipes.rms_norm, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, wqn, &self.q_buf }, &rms_h, @sizeOf(RmsPush), 0);
         cmd.dispatch(&self.pipes.rms_norm, .{ d.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.k_buf, wkn, &self.k_buf }, &rms_h, @sizeOf(RmsPush), 0);
-        const rope_q = RopePush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_head, .position = pos, .freq_base_bits = 0, .attn_scale_bits = 0 };
+        const rope_q = RopePush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_head, .position = pos +% shift, .freq_base_bits = 0, .attn_scale_bits = 0 };
         cmd.dispatch(&self.pipes.rope, .{ d.n_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.q_buf, &self.q_buf, &self.inv_freq }, &rope_q, @sizeOf(RopePush), 0);
-        const rope_k = RopePush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_kv_head, .position = pos, .freq_base_bits = 0, .attn_scale_bits = 0 };
+        const rope_k = RopePush{ .stride = d.head_dim, .rope_dim = d.rope_dim, .n_heads = d.n_kv_head, .position = pos +% shift, .freq_base_bits = 0, .attn_scale_bits = 0 };
         cmd.dispatch(&self.pipes.rope, .{ d.n_kv_head, 1, 1 }, .{ 256, 1, 1 }, &.{ &self.k_buf, &self.k_buf, &self.inv_freq }, &rope_k, @sizeOf(RopePush), 0);
         const kvw = KvWritePush{ .kv_dim = d.kv_dim, .dst_offset = pos * d.kv_dim };
         cmd.dispatch(&self.pipes.kv_cache_write, .{ ceilDiv(d.kv_dim, 64), 1, 1 }, .{ 64, 1, 1 }, &.{ &self.k_buf, kk, &self.v_buf, vv }, &kvw, @sizeOf(KvWritePush), 0);
@@ -13047,7 +13176,7 @@ pub const ForwardCuda = struct {
         const kv_stride = self.kv_format.bytes(s.stride, d.kv_dim) catch return false;
         if (kv_stride > std.math.maxInt(u32)) return false;
         var t: qwen4_cuda.SlotRows = .{};
-        for (rows, 0..) |row, r| t.add(@intCast(r), row.slot, row.pos);
+        for (rows, 0..) |row, r| t.add(@intCast(r), row.slot, row.pos, self.shiftAt(row.slot, row.pos));
         const grid = [3]u32{ d.n_head + 2 * d.n_kv_head, t.n, 1 };
         const bufs = [_]*const CudaBuffer{ &b.qfull, &b.k, &b.v, wqn, wkn, &self.inv_freq, &b.q, &b.attn_gate, &s.kv_k[L], &s.kv_v[L] };
         if (f32_front) {
@@ -13087,7 +13216,7 @@ pub const ForwardCuda = struct {
             const first = front_done or seen & bit == 0;
             seen |= bit;
             if (!first or !st.qsaRowSelects(L, row.pos)) continue;
-            t.add(@intCast(r), row.slot, row.pos);
+            t.add(@intCast(r), row.slot, row.pos, self.shiftAt(row.slot, row.pos));
         }
         if (t.n == 0) return 0;
         const kv_stride = self.kv_format.bytes(s.stride, d.kv_dim) catch return 0;
@@ -13150,12 +13279,12 @@ pub const ForwardCuda = struct {
             if (taken_before & (@as(u32, 1) << @intCast(r)) != 0) continue;
             const keys = row.pos + 1;
             if (indexed and keys > st.qsa.?.firstSparse()) continue;
-            all.add(@intCast(r), row.slot, row.pos);
+            all.add(@intCast(r), row.slot, row.pos, self.shiftAt(row.slot, row.pos));
             if (keys >= attn_split_min_keys) {
-                split.add(@intCast(r), row.slot, row.pos);
+                split.add(@intCast(r), row.slot, row.pos, 0);
                 stride = @max(stride, attnSplits(keys));
             } else {
-                naive.add(@intCast(r), row.slot, row.pos);
+                naive.add(@intCast(r), row.slot, row.pos, 0);
                 most = @max(most, keys);
             }
         }
@@ -13213,7 +13342,7 @@ pub const ForwardCuda = struct {
     fn attentionDecodeCore(self: *ForwardCuda, cmd: *command.CudaCommand, L: u32, pos: u32, wqn: *const CudaBuffer, wkn: *const CudaBuffer, front: bool, gate: ?*const CudaBuffer, indexed: ?bool) bool {
         const d = self.d;
         if (front) self.attentionFrontendDispatch(cmd, wqn, wkn, &self.kv_k[L], &self.kv_v[L], pos);
-        const qsa = indexed orelse (if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim, false) else false);
+        const qsa = indexed orelse (if (self.q4) |*state| state.qsaDispatch(self, cmd, L, &self.norm_buf, 1, pos, self.ropeAt(pos), false) else false);
         // attention: out → attn_out_buf
         const seq_len = pos + 1;
         const attn = AttnPush{ .head_dim = d.head_dim, .n_heads = d.n_head, .n_kv_heads = d.n_kv_head, .seq_len = seq_len, .attn_scale_bits = 0, .sink_offset = L * d.n_head };
@@ -13287,10 +13416,10 @@ pub const ForwardCuda = struct {
             var most: u32 = 0;
             for (positions[at..end], slots[at..end], at..) |pos, slot, row| {
                 if (pos + 1 >= attn_split_min_keys) {
-                    split.add(@intCast(row), slot, pos);
+                    split.add(@intCast(row), slot, pos, 0);
                     stride = @max(stride, attnSplits(pos + 1));
                 } else {
-                    naive.add(@intCast(row), slot, pos);
+                    naive.add(@intCast(row), slot, pos, 0);
                     most = @max(most, pos + 1);
                 }
             }
@@ -13344,10 +13473,10 @@ pub const ForwardCuda = struct {
         // rows (ZINC_QKV_SELECT=0 keeps the selection after them). The merged
         // launch follows only when the indexer reports it left the selection.
         // Never in a captured graph: the choice depends on the position.
-        var indexed: ?bool = if (qkv_multi) self.q4.?.qsaDispatchEarly(self, &cmd, L, &self.norm_buf, 1, pos, &self.inv_freq, d.rope_dim, false) else null;
+        var indexed: ?bool = if (qkv_multi) self.q4.?.qsaDispatchEarly(self, &cmd, L, &self.norm_buf, 1, pos, self.ropeAt(pos), false) else null;
         var merged = false;
         if (indexed == null and qkv_multi and !self.capturing and self.q4.?.qkvSelects(L, pos)) {
-            const r = self.q4.?.qsaDispatchScores(self, &cmd, L, &self.norm_buf, pos, &self.inv_freq, d.rope_dim);
+            const r = self.q4.?.qsaDispatchScores(self, &cmd, L, &self.norm_buf, pos, self.ropeAt(pos));
             indexed = r.qsa;
             merged = r.deferred;
         }

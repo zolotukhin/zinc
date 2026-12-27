@@ -14,3 +14,6 @@ pub const glimmer = [_][]const u8{ "glimmer_loops.cu", "glimmer.cu" };
 
 /// Its picture encoder, one more module.
 pub const vision = [_][]const u8{"glimmer_vision.cu"};
+
+/// Qwen4's picture encoder, a module too.
+pub const qwen4_vision = [_][]const u8{"qwen4_vision.cu"};

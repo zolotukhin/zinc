@@ -27,6 +27,11 @@
 //!       Encode a picture, given as red, green and blue bytes, and write its
 //!       tokens' rows as F32, or the patches' rows after so many layers.
 //!
+//!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- qwen4-pictures <vision.gguf> <layers> <times> [<pixels> <width> <height> <out>]...
+//!       The same for Qwen4's encoder and one picture after another, with the
+//!       best time of each. 27 layers and more write the tokens' rows. "-"
+//!       stands for made-up pixels, or for no output.
+//!
 //!   ./scripts/zig.sh build rocm-dbg -Dbackend=rocm -- quantize-rows
 //!       Bitwise CPU packing reference across the Y-grid limit, with guards.
 //!
@@ -48,6 +53,7 @@ const glimmer_rows = @import("compute/glimmer_rows.zig");
 const is_rocm = std.mem.eql(u8, @import("build_options").backend, "rocm");
 const forward_glimmer = if (is_rocm) @import("compute/forward_glimmer.zig") else struct {};
 const vision = if (is_rocm) @import("compute/glimmer_vision.zig") else struct {};
+const qwen4_vision = if (is_rocm) @import("compute/qwen4_vision.zig") else struct {};
 
 /// Drives either the qwen35/qwen36 (`ForwardCuda`) or gemma4 (`ForwardGemma`)
 /// decode engine, selected from the model architecture. Both expose the same
@@ -524,6 +530,12 @@ pub fn main(process_init: std.process.Init) !void {
         const times = if (args.next()) |n| try std.fmt.parseInt(u32, n, 10) else 1;
         if (comptime !is_rocm) return error.RequiresRocm;
         try pictureMode(allocator, path, pixels, width, height, out, layers, times);
+    } else if (std.mem.eql(u8, first, "qwen4-pictures")) {
+        const path = args.next() orelse return error.ModelPathRequired;
+        const layers = try std.fmt.parseInt(u32, args.next() orelse return error.LayersRequired, 10);
+        const times = try std.fmt.parseInt(u32, args.next() orelse return error.TimesRequired, 10);
+        if (comptime !is_rocm) return error.RequiresRocm;
+        try qwen4PicturesMode(allocator, path, layers, times, &args);
     } else if (std.mem.eql(u8, first, "pfcheck")) {
         const ids_arg = args.next() orelse return error.TokenIdsRequired;
         const model_path = args.next() orelse DEFAULT_MODEL;
@@ -589,6 +601,41 @@ fn pictureMode(allocator: std.mem.Allocator, path: []const u8, pixels_path: []co
     const names = try std.fmt.allocPrint(allocator, "{s}.places", .{out_path});
     defer allocator.free(names);
     try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = names, .data = std.mem.sliceAsBytes(layout.places) });
+}
+
+/// Pictures through Qwen4's encoder, one after another, to compare with the
+/// reference's numbers and to time them.
+fn qwen4PicturesMode(allocator: std.mem.Allocator, path: []const u8, layers: u32, times: u32, args: anytype) !void {
+    var dev = try device.CudaDevice.initBest(allocator);
+    defer dev.deinit();
+    var timer = try host_io.Timer.start();
+    var encoder = try qwen4_vision.Encoder.init(allocator, dev.ctx, path);
+    defer encoder.deinit();
+    std.debug.print("PICTURE weights in {d:.0} ms\n", .{@as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms});
+    while (args.next()) |pixels_path| {
+        const columns = try std.fmt.parseInt(u32, args.next() orelse return error.PictureRequired, 10) / qwen4_vision.token_side;
+        const rows = try std.fmt.parseInt(u32, args.next() orelse return error.PictureRequired, 10) / qwen4_vision.token_side;
+        const out_path = args.next() orelse return error.OutputRequired;
+        const tokens: usize = columns * rows;
+        const pixels = if (std.mem.eql(u8, pixels_path, "-")) blk: {
+            const made_up = try allocator.alloc(u8, tokens * qwen4_vision.token_side * qwen4_vision.token_side * 3);
+            for (made_up, 0..) |*p, i| p.* = @truncate(i *% 2654435761 >> 24);
+            break :blk made_up;
+        } else try std.Io.Dir.cwd().readFileAlloc(host_io.io, pixels_path, allocator, .limited(1 << 28));
+        defer allocator.free(pixels);
+        const whole = layers >= qwen4_vision.n_layers;
+        const out = try allocator.alloc(f32, if (whole) tokens * qwen4_vision.out_width else tokens * 4 * 1152);
+        defer allocator.free(out);
+        var best: f64 = std.math.inf(f64);
+        for (0..times) |_| {
+            _ = timer.lap();
+            if (whole) try encoder.encode(columns, rows, pixels, out) else try encoder.encodeLayers(columns, rows, pixels, layers, out);
+            best = @min(best, @as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms);
+        }
+        const memory = qwen4_vision.Encoder.deviceBytes(columns, rows);
+        std.debug.print("PICTURE {d} x {d}: {d} tokens, {d:.0} MiB, {d:.1} ms\n", .{ columns, rows, tokens, @as(f64, @floatFromInt(memory)) / (1 << 20), best });
+        if (!std.mem.eql(u8, out_path, "-")) try std.Io.Dir.cwd().writeFile(host_io.io, .{ .sub_path = out_path, .data = std.mem.sliceAsBytes(out) });
+    }
 }
 
 /// Bit-exact CPU oracle for the ROCm MMQ packer, including the Y-grid
