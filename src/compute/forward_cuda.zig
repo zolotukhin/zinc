@@ -141,6 +141,10 @@ const ExpertSlots = struct {
     /// chunks' compute on a PCIe 4.0 x4 link; from there on more of them only
     /// save the first layer's.
     const span_max = 10;
+    /// Between two spans other requests write a little of their replies. With
+    /// this many chunks that takes less than a second, and a layer's compute
+    /// still hides most of its fetch.
+    const span_among = 3;
 
     /// The most experts one plan lists: a layer's.
     const plan_max = 256;
@@ -1975,11 +1979,12 @@ fn slotDeviceTokens() u32 {
 }
 
 /// Whether `n` Qwen4 request slots of `slot_ctx` positions share the memory of
-/// slotDeviceTokens (slot_pool.zig) instead of having all of theirs.
+/// slotDeviceTokens (slot_pool.zig) instead of having all of theirs. Beside the
+/// expert cache they always do: experts have what no conversation needs.
 fn slotsShareMemory(model: *const loader.Model, format: kv_storage.Format, n: u32, slot_ctx: u32) bool {
     if (comptime !is_rocm or is_level_zero) return false;
-    return model.config.architecture == .qwen4 and model.expert_pool == null and format == .q8 and n > 1 and
-        @as(u64, n) * slot_ctx > slotDeviceTokens();
+    return model.config.architecture == .qwen4 and format == .q8 and n > 1 and
+        (model.expert_pool != null or @as(u64, n) * slot_ctx > slotDeviceTokens());
 }
 
 /// Device slots for the K/V blocks a prompt reads from system memory, where
@@ -4213,9 +4218,9 @@ pub const ForwardCuda = struct {
                 self.pictures = .{ .allocator = allocator, .ctx = ctx, .path = model.vision_path, .block = @max(1, self.q4.?.layout.compress_ratio) };
             if (slots_share) {
                 // Any row of a slot may move to system memory.
-                try self.q4.?.stageFar(&init_guard, allocator, 0, slot_far_blocks);
+                try self.q4.?.stageFar(&init_guard, allocator, 0, slot_far_blocks, model.expert_pool != null);
                 self.q4.?.farFrom(max_ctx);
-            } else if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens, qwen4_cuda.Qsa.max_far_slots);
+            } else if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens, qwen4_cuda.Qsa.max_far_slots, model.expert_pool != null);
             if (comptime is_rocm and !is_level_zero) if (model.expert_pool != null or kv_device_tokens < max_ctx) {
                 const row = try kv_format.rowBytes(d.kv_dim);
                 var n = 2 * std.mem.count(bool, self.layer_is_attn, &.{true});
@@ -4241,8 +4246,11 @@ pub const ForwardCuda = struct {
                 };
                 std.debug.assert(n == bufs.len);
                 self.paged = .{ .bufs = bufs, .max = max_ctx, .device = if (slots_share) max_ctx else kv_device_tokens };
-                // The K/V's device part has its memory (paged_rows.createBuffer).
-                if (!keys_paged and !slots_share) {
+                if (keys_paged) {
+                    self.paged.?.piece = paged_rows.pieceOf(row);
+                    if (self.paged.?.piece > 0) self.paged.?.least = self.paged.?.piece;
+                } else if (!slots_share) {
+                    // The K/V's device part has its memory (paged_rows.createBuffer).
                     self.paged.?.least = kv_device_tokens;
                     self.paged.?.rows = kv_device_tokens;
                 }
@@ -5792,8 +5800,14 @@ pub const ForwardCuda = struct {
         };
         std.debug.assert(n == s.pool_bufs.len);
         s.stage = try buffer.createBuffer(self.ctx, s.pool_bufs[0].bytes(paged_rows.step));
-        s.pool = try slot_pool.SlotPool.init(a, s.pool_bufs, s.n, s.ctx);
+        const experts = self.model.expert_pool != null;
+        s.pool = try slot_pool.SlotPool.init(a, s.pool_bufs, s.n, s.ctx, if (experts) paged_rows.pieceOf(row) else 0);
         const pool = &s.pool.?;
+        if (experts) {
+            // The expert cache holds that memory until conversations need it.
+            for (pool.slots, 0..) |*p, slot| pool.budget += p.bytes(pool.share(@intCast(slot), slotDeviceTokens()));
+            return;
+        }
         for (pool.slots, 0..) |*p, slot| p.grow(self.ctx, pool.share(@intCast(slot), slotDeviceTokens())) catch |err| {
             log.err("Qwen4: {d} request slots need device memory for {d} tokens, and {d} MiB are free: pass a smaller --parallel or -c", .{ s.n, slotDeviceTokens(), shim.cuda_free_memory(self.ctx) / (1024 * 1024) });
             return err;
@@ -5820,7 +5834,8 @@ pub const ForwardCuda = struct {
         const pool = self.slotPool() orelse return;
         const kept: u32 = if (self.q4_slots.?.prompt_caches[slot]) |*c| (if (c.valid) @intCast(c.tokens.len) else 0) else 0;
         pool.leave(slot, kept);
-        // The system gets back what the next turn does not need.
+        // The system gets back what the next turn does not need. So do the
+        // experts, when the next prompt is there (prefillBatched).
         const p = &pool.slots[slot];
         if (p.device < p.rows) self.shrinkSlot(slot, @max(p.device, p.atLeast(kept)));
     }
@@ -5845,6 +5860,7 @@ pub const ForwardCuda = struct {
         errdefer pool.moved(slot, pool.slots[slot].device);
         var work: SlotMoves = .{};
         while (try self.nextSlotMove(pool, slot, end)) |action| try self.moveSlots(pool, slot, action, &work);
+        try self.holdStage();
         work.report(slot, pool);
     }
 
@@ -5885,9 +5901,13 @@ pub const ForwardCuda = struct {
         if (comptime !is_rocm or is_level_zero) return;
         if (work.timer == null) work.timer = host_io.Timer.start() catch null;
         switch (action) {
-            .grow => |rows| pool.slots[slot].grow(self.ctx, rows) catch {
-                log.err("Qwen4: no memory for the K/V rows of {d} tokens ({d} MiB of GPU memory free)", .{ rows, shim.cuda_free_memory(self.ctx) / (1024 * 1024) });
-                return error.KvCacheDoesNotFit;
+            .grow => |rows| {
+                const p = &pool.slots[slot];
+                try self.fitSlots(p.bytes(rows) - p.bytes(p.rows));
+                p.grow(self.ctx, rows) catch {
+                    log.err("Qwen4: no memory for the K/V rows of {d} tokens ({d} MiB of GPU memory free)", .{ rows, shim.cuda_free_memory(self.ctx) / (1024 * 1024) });
+                    return error.KvCacheDoesNotFit;
+                };
             },
             .trim => |t| self.shrinkSlot(t.slot, t.rows),
             .spill => |span| {
@@ -5895,6 +5915,7 @@ pub const ForwardCuda = struct {
                 work.to_host += span.to - span.from;
             },
             .fetch => |span| {
+                try self.fitSlots(pool.moveBytes(span));
                 try self.moveSlotRows(pool, span, .device);
                 work.to_device += span.to - span.from;
             },
@@ -5920,6 +5941,15 @@ pub const ForwardCuda = struct {
         p.shrink(self.ctx, rows); // once every launch is done
         pool.moved(slot, p.device);
         self.farRowsChanged(slot);
+    }
+
+    /// Free the memory of the rows that no conversation uses, for the experts,
+    /// before `slot` reads a prompt that needs `end` positions.
+    fn giveUnusedRows(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32, end: u32) void {
+        for (pool.slots, pool.used, 0..) |*p, used, i| {
+            const rows = p.atLeast(if (i == slot) end else used);
+            if (rows < p.rows) self.shrinkSlot(@intCast(i), rows);
+        }
     }
 
     /// Prompts of the active slot stage the blocks it has in system memory.
@@ -5981,6 +6011,7 @@ pub const ForwardCuda = struct {
             if (action == .spill and work.to_host >= slot_exchanges * paged_rows.step) break;
             try self.moveSlots(pool, slot, action, &work);
         }
+        try self.holdStage();
         work.report(slot, pool);
     }
 
@@ -6473,7 +6504,9 @@ pub const ForwardCuda = struct {
         if (self.slotPool()) |pool| {
             const slot = self.q4_slots.?.active;
             pool.used[slot] = self.own_rows;
-            try self.holdSlot(slot, self.promptRows(tokens.len));
+            const rows = self.promptRows(tokens.len);
+            if (self.expert_slots != null) self.giveUnusedRows(pool, slot, rows);
+            try self.holdSlot(slot, rows);
             try self.fetchSlotRows(slot);
         } else try self.setRows(self.promptRows(tokens.len));
         self.claimRows(@intCast(tokens.len));
@@ -7130,7 +7163,15 @@ pub const ForwardCuda = struct {
         const n = std.math.divCeil(usize, left, chunk) catch unreachable;
         const c = if (self.expert_slots) |*c| c else return 1;
         if (n == 1 or !c.spans or self.model.expert_pool.?.slots < 4 * c.lent) return 1;
-        return std.math.divCeil(usize, n, std.math.divCeil(usize, n, ExpertSlots.span_max) catch unreachable) catch unreachable;
+        const most: usize = if (self.othersRun()) ExpertSlots.span_among else ExpertSlots.span_max;
+        return std.math.divCeil(usize, n, std.math.divCeil(usize, n, most) catch unreachable) catch unreachable;
+    }
+
+    /// Whether requests run in other slots than the active one.
+    fn othersRun(self: *const ForwardCuda) bool {
+        const pool = self.slotPool() orelse return false;
+        for (pool.live, 0..) |live, slot| if (live and slot != self.q4_slots.?.active) return true;
+        return false;
     }
 
     /// Prefill `tokens`, two or more chunks of `chunk` (the last may be short)
@@ -10417,28 +10458,29 @@ pub const ForwardCuda = struct {
         const pool = &self.model.expert_pool.?;
         const ctx = self.ctx;
         const a = self.allocator;
-        try self.holdRows(1);
+        if (self.slotPool() == null) try self.holdRows(1);
         const free = @min(shim.cuda_free_memory(ctx), shim.cuda_total_memory(ctx) -| shim.rocm_memory_in_use(ctx));
         const mib = @as(u64, 1) << 20;
-        const rows: u64 = if (self.paged) |*p| p.bytes(p.rows) else 0;
+        const rows = self.rowMemory();
         const cap = (loader.expertCacheMib() orelse free / mib) * mib;
         // A span lends out the slots its other chunks' streams take: not worth
         // it, or not possible, when that is most of them.
         const lent = std.math.divCeil(usize, (ExpertSlots.span_max + 1) / 3 * @as(usize, self.q4_chunk) * self.q4.?.layout.hc * self.d.n_embd * @sizeOf(f32), @min(pool.slices[0], pool.slices[1], pool.slices[2])) catch unreachable;
         var c = ExpertSlots{
-            .room = free -| ExpertSlots.headroom + rows,
+            .room = free -| ExpertSlots.headroom + rows.now,
             .most = @intCast(@min(pool.experts, cap / pool.expertBytes())),
             .lent = @intCast(lent),
             .spans = envFlag("ZINC_EXPERT_SPANS", true),
         };
-        const least = self.slotsBeside(&c, self.max_ctx);
+        const least = self.slotsBeside(&c, rows.most);
+        const beside = if (self.slotPool() != null) slotDeviceTokens() else self.max_ctx;
         if (least < Placement.expert_cache_min_slots) {
-            log.err("Qwen4: a {d}-token context leaves {d} MiB of this card for experts, and they need {d}; pass a shorter -c, or free GPU memory and retry", .{
-                self.max_ctx, least * pool.expertBytes() / mib, Placement.expert_cache_min_slots * pool.expertBytes() / mib,
+            log.err("Qwen4: conversations of {d} tokens leave {d} MiB of this card for experts, and they need {d}; pass a shorter -c, or free GPU memory and retry", .{
+                beside, least * pool.expertBytes() / mib, Placement.expert_cache_min_slots * pool.expertBytes() / mib,
             });
             return error.ContextDoesNotFit;
         }
-        const slots = self.slotsBeside(&c, if (self.paged) |*p| p.rows else self.max_ctx);
+        const slots = self.slotsBeside(&c, rows.now);
         errdefer c.deinit();
         const plan_len = 1 + 2 * ExpertSlots.plan_max;
         inline for (.{ &c.slot, &c.owner, &c.stamp, &c.plan, &c.ahead }, .{ pool.experts, slots, slots, plan_len, plan_len }) |b, n|
@@ -10449,7 +10491,7 @@ pub const ForwardCuda = struct {
             self.expert_slots = null;
             self.model.setExpertSlots(0) catch {};
         }
-        try self.fitSlots();
+        try self.fitSlots(0);
 
         const n_layers = pool.experts / self.d.n_experts;
         const slot = try a.alloc(u32, pool.experts);
@@ -10480,19 +10522,46 @@ pub const ForwardCuda = struct {
         try self.checkExecution();
         const mb_per_s = slots * pool.expertBytes() * 1000 / @max(1, fill.read());
         self.expert_slots.?.beside_groups = @intCast(std.math.clamp(mb_per_s * 8 / 7000, 4, 64));
-        log.info("Expert cache: {d} of {d} experts in VRAM, {d} once all {d} context tokens are in use; host memory reads at {d}.{d} GB/s", .{ slots, pool.experts, least, self.max_ctx, mb_per_s / 1000, mb_per_s % 1000 / 100 });
+        log.info("Expert cache: {d} of {d} experts in VRAM, {d} beside conversations of {d} tokens; host memory reads at {d}.{d} GB/s", .{ slots, pool.experts, least, beside, mb_per_s / 1000, mb_per_s % 1000 / 100 });
     }
 
-    /// The expert slots that fit beside `rows` K/V rows.
-    fn slotsBeside(self: *const ForwardCuda, c: *const ExpertSlots, rows: u32) u32 {
+    /// Device memory of K/V rows and index keys: what conversations have, and
+    /// the most they can get.
+    fn rowMemory(self: *const ForwardCuda) struct { now: u64, most: u64 } {
+        const stage = if (self.q4) |*q4| q4.farBytes() else 0;
+        const open = if (stage > 0 and self.q4.?.farOpen()) stage else 0;
+        if (self.slotPool()) |pool| return .{ .now = pool.deviceBytes() + open, .most = pool.budget + stage };
+        const p = if (self.paged) |*p| p else return .{ .now = 0, .most = 0 };
+        return .{ .now = p.bytes(p.rows) + open, .most = p.bytes(p.max) + stage };
+    }
+
+    /// After rows moved, came or went: prompts stage the K/V blocks they read
+    /// from system memory (Qsa.far_slots) while a conversation has any there,
+    /// and the expert cache has all that is left.
+    fn holdStage(self: *ForwardCuda) !void {
+        if (self.expert_slots == null) return;
+        const q4 = &self.q4.?;
+        const far = if (self.slotPool()) |pool| pool.hostBytes() > 0 else if (self.paged) |*p| p.rows > p.device else false;
+        if (!far and q4.farOpen()) q4.closeFar(self.ctx);
+        if (far and !q4.farOpen() and q4.farBytes() > 0) {
+            try self.fitSlots(q4.farBytes());
+            // Without it prompts read these blocks over the bus.
+            q4.openFar(self.ctx) catch log.warn("Qwen4: no device memory to stage K/V blocks in: prompts past {d} tokens are read more slowly", .{slotDeviceTokens()});
+        }
+        try self.fitSlots(0);
+    }
+
+    /// The expert slots that fit beside `taken` bytes of K/V rows.
+    fn slotsBeside(self: *const ForwardCuda, c: *const ExpertSlots, taken: u64) u32 {
         const pool = &self.model.expert_pool.?;
-        const taken = if (self.paged) |*p| p.bytes(rows) else 0;
         return native_memory_estimate.RocmWeightPlacement.expertSlots(.{ pool.slices[0], pool.slices[1], pool.slices[2] }, c.most, c.room -| taken, buffer.map_page);
     }
 
-    /// Give the expert cache the slots that the K/V rows in use leave.
-    fn fitSlots(self: *ForwardCuda) !void {
-        const slots = self.slotsBeside(&self.expert_slots.?, if (self.paged) |*p| p.rows else self.max_ctx);
+    /// Give the expert cache the slots that conversations leave, now that they
+    /// have rows or once they get `more` bytes of them.
+    fn fitSlots(self: *ForwardCuda, more: u64) !void {
+        const c = if (self.expert_slots) |*c| c else return;
+        const slots = self.slotsBeside(c, self.rowMemory().now + more);
         if (slots < self.model.expert_pool.?.slots) {
             var cmd = try command.beginCommand(self.ctx);
             self.lendSlots(&cmd, slots);
@@ -10577,15 +10646,12 @@ pub const ForwardCuda = struct {
             log.err("Qwen4: the K/V of {d} tokens needs {d} MiB more of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{ rows, more / mib, available / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib });
             return error.KvCacheDoesNotFit;
         }
-        if (self.expert_slots != null) {
-            p.rows = rows; // what fitSlots leaves room for
-            defer p.rows = had;
-            try self.fitSlots();
-        }
+        try self.fitSlots(p.bytes(rows) - p.bytes(had));
         p.grow(self.ctx, rows) catch {
             log.err("Qwen4: no memory for the K/V rows of {d} tokens ({d} MiB of GPU memory free); free some and retry", .{ rows, shim.cuda_free_memory(self.ctx) / mib });
             return error.KvCacheDoesNotFit;
         };
+        try self.holdStage();
     }
 
     /// Free the K/V memory of the positions from `rows` on that no prompt set
@@ -10596,7 +10662,7 @@ pub const ForwardCuda = struct {
         var cmd = try command.beginCommand(self.ctx);
         cmd.commitAndWait();
         p.shrinkBut(self.ctx, rows, kept);
-        if (self.expert_slots != null) try self.fitSlots();
+        try self.holdStage();
     }
 
     /// Where the rows end that a prompt set aside beside the expert cache has

@@ -2371,7 +2371,7 @@ const AcceleratorResources = struct {
             break :plan fittedServePlan(config, model.config, inspection.weights_bytes, model.placement, context, kv_cache, device.totalMemory(), inspection.inkling) catch |err| switch (err) {
                 error.ContextDoesNotFit => return err,
                 else => |e| {
-                    logServePlanError(e, config, model.config, model.placement, kv_cache);
+                    logServePlanError(e, config, model.config, kv_cache);
                     return e;
                 },
             };
@@ -2426,11 +2426,7 @@ const AcceleratorResources = struct {
         if (host_io.getenv("ZINC_SCHED_EOS")) |v| eos = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \n\r\t"), 10) catch eos;
         const eot = if (self.debug_ids) null else if (tool_format_mod.forTokenizer(tokenizer).native_gemma) tokenizer.token_to_id.get("<|tool_response>") else if (tokenizer.detectTemplateKind() == .atem) tokenizer.eot_id else null;
         const nslots = plan.slots;
-        if (model.placement.expert_cache_bytes > 0) {
-            // Each request evicts the others' experts. On an RX 9070 XT two took
-            // 3.6 s on one slot and 5.0 s on two, and four 5.7 s and 10.7 s.
-            if (nslots > 1) log.warn("This card holds only part of Qwen4's experts, and {d} request slots compete for them: requests finish sooner one after another, with --parallel 1", .{nslots});
-        } else if (self.fwd.? == .glimmer) {
+        if (self.fwd.? == .glimmer) {
             log.info("{d} request slot{s} of {d} tokens; pass --parallel or -c to choose", .{ nslots, if (nslots == 1) "" else "s", slot_ctx });
         } else if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
@@ -2557,7 +2553,7 @@ const AcceleratorManager = struct {
         const plan: ServePlan = if (loader_cuda_mod.packsGlimmer(cfg)) .{ .slots = 1, .context = native_fallback_context } else fittedServePlan(self.config, cfg, inspection.weights_bytes, inspection.placement, ordinaryContext(self.config, cfg, self.slotContext(entry), inspection.placement.host_embeddings), kv_cache, self.device.totalMemory(), inspection.inkling) catch |err| switch (err) {
             error.ContextDoesNotFit => return error.ModelDoesNotFit,
             else => |e| {
-                logServePlanError(e, self.config, cfg, inspection.placement, kv_cache);
+                logServePlanError(e, self.config, cfg, kv_cache);
                 return error.UnsupportedKvCacheConfiguration;
             },
         };
@@ -2936,7 +2932,7 @@ fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
 /// device memory the others leave, then system memory.
 fn placedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement, context: u32, kv_cache: ?[]const u8) ServePlanError!ServePlan {
     if (cfg.architecture == .qwen4 and !placement.host_embeddings and config.max_parallel_explicit and config.max_parallel > 1 and
-        qwen4SlotsShare(placement, try qwen4SlotKv(kv_cache)))
+        qwen4SlotsShare(try qwen4SlotKv(kv_cache)))
         return qwen4SharedSlotPlan(config.max_parallel, config.context_length, cfg.context_length);
     return nativeServePlan(config, cfg, placement.host_embeddings, context, kv_cache);
 }
@@ -3110,9 +3106,9 @@ fn qwen4SlotPlan(n: u32, context: ?u32, kv: kv_storage_mod.Format) ServePlanErro
 
 /// Whether Qwen4's request slots share the device memory of their K/V
 /// (compute/slot_pool.zig), as ForwardCuda.slotsShareMemory decides: on ROCm
-/// with the Q8 cache, unless the card's spare memory holds experts.
-fn qwen4SlotsShare(placement: native_memory_estimate.RocmWeightPlacement, kv: kv_storage_mod.Format) bool {
-    return gpu.is_rocm and kv == .q8 and placement.expert_cache_bytes == 0;
+/// with the Q8 cache.
+fn qwen4SlotsShare(kv: kv_storage_mod.Format) bool {
+    return gpu.is_rocm and kv == .q8;
 }
 
 fn qwen4SharedSlotPlan(n: u32, context: ?u32, trained: u32) ServePlanError!ServePlan {
@@ -3123,17 +3119,17 @@ fn qwen4SharedSlotPlan(n: u32, context: ?u32, trained: u32) ServePlanError!Serve
 }
 
 /// The most tokens `-c` may ask for, for each of `n` Qwen4 request slots.
-fn qwen4SlotContextMost(n: u32, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement, kv: kv_storage_mod.Format) u32 {
-    return if (qwen4SlotsShare(placement, kv)) cfg.context_length else qwen4SlotContextLimit(n, kv);
+fn qwen4SlotContextMost(n: u32, cfg: @import("model/config.zig").ModelConfig, kv: kv_storage_mod.Format) u32 {
+    return if (qwen4SlotsShare(kv)) cfg.context_length else qwen4SlotContextLimit(n, kv);
 }
 
-fn logServePlanError(err: ServePlanError, config: Config, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement, kv_cache: ?[]const u8) void {
+fn logServePlanError(err: ServePlanError, config: Config, cfg: @import("model/config.zig").ModelConfig, kv_cache: ?[]const u8) void {
     const most = kv_storage_mod.qwen4_max_slots;
     switch (err) {
         error.TooManyQwen4Slots => log.err("Qwen4 serves at most {d} request slots; pass --parallel {d} or less", .{ most, most }),
         error.Qwen4SlotContextTooLarge => {
             const kv = qwen4SlotKv(kv_cache) catch unreachable; // the plan parsed it first
-            const limit = qwen4SlotContextMost(config.max_parallel, cfg, placement, kv);
+            const limit = qwen4SlotContextMost(config.max_parallel, cfg, kv);
             log.err("{d} Qwen4 request slots take at most {d} tokens each with the {s} KV cache; pass -c {d} or less, or fewer slots", .{ config.max_parallel, limit, @tagName(kv), limit });
         },
         error.InvalidKvCacheFormat => log.err("ZINC_KV_CACHE must be f32 or q8", .{}),
@@ -3189,13 +3185,13 @@ test "Qwen4's slots on ROCm share their memory, and each takes a whole context" 
     try std.testing.expectError(error.Qwen4SlotContextTooLarge, qwen4SharedSlotPlan(2, 1048577, cfg.context_length));
     try std.testing.expectError(error.TooManyQwen4Slots, qwen4SharedSlotPlan(9, null, cfg.context_length));
 
-    // The F32 cache, a card with an expert cache and the other backends split
-    // their budgets as before.
+    // The F32 cache and the other backends split their budgets as before. A
+    // card that holds only part of the experts shares like a larger one.
     const eight: Config = .{ .max_parallel = 8, .max_parallel_explicit = true };
     const split = try nativeServePlan(eight, cfg, false, 393216, null);
     try std.testing.expectEqual(@as(u32, 32768), split.context);
     try std.testing.expectEqual(if (gpu.is_rocm) ServePlan{ .slots = 8, .context = 262144, .kv = .q8 } else split, try placedServePlan(eight, cfg, .{}, 393216, null));
-    try std.testing.expectEqual(split, try placedServePlan(eight, cfg, .{ .expert_cache_bytes = 1 << 30 }, 393216, null));
+    try std.testing.expectEqual(try placedServePlan(eight, cfg, .{}, 393216, null), try placedServePlan(eight, cfg, .{ .expert_cache_bytes = 1 << 30 }, 393216, null));
     try std.testing.expectEqual(try nativeServePlan(eight, cfg, false, 393216, "f32"), try placedServePlan(eight, cfg, .{}, 393216, "f32"));
     // One slot is what it was.
     try std.testing.expectEqual(try nativeServePlan(.{}, cfg, false, 393216, null), try placedServePlan(.{}, cfg, .{}, 393216, null));
@@ -5382,7 +5378,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             switch (err) {
                 error.TooManyQwen4Slots => try printDiagnosticCheck(writer, report, .fail, "Request slots", "Qwen4 serves at most {d}; pass --parallel {d} or less", .{ kv_storage_mod.qwen4_max_slots, kv_storage_mod.qwen4_max_slots }),
                 error.Qwen4SlotContextTooLarge => {
-                    const limit = qwen4SlotContextMost(config.max_parallel, cfg, inspection.placement, qwen4SlotKv(kv_cache) catch unreachable);
+                    const limit = qwen4SlotContextMost(config.max_parallel, cfg, qwen4SlotKv(kv_cache) catch unreachable);
                     try printDiagnosticCheck(writer, report, .fail, "Request slots", "{d} Qwen4 slots take at most {d} tokens each; pass -c {d} or less", .{ config.max_parallel, limit, limit });
                 },
                 error.InvalidKvCacheFormat => try printDiagnosticCheck(writer, report, .fail, "KV format", "ZINC_KV_CACHE must be f32 or q8", .{}),
@@ -5416,7 +5412,7 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
             return error.DiagnosticsFailed;
         }
         const shared_tokens = kv_storage_mod.qwen4_q8_slot_budget;
-        const shares = cfg.architecture == .qwen4 and qwen4SlotsShare(inspection.placement, format) and slots > 1 and @as(u64, slots) * context > shared_tokens;
+        const shares = cfg.architecture == .qwen4 and qwen4SlotsShare(format) and slots > 1 and @as(u64, slots) * context > shared_tokens;
         const planned = if (inspection.inkling) |layout|
             native_memory_estimate.inklingEstimate(layout, weights_bytes, context)
         else if (shares)

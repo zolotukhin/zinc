@@ -175,9 +175,14 @@ runs, so replies are the same wherever the experts sit.
   instead of 293 tok/s, code at 306 instead of 252, math at 353 instead of 289 and
   prose at 188 instead of 193. All 22,150 tokens together take 7% less time, and
   every reply is the same. `ZINC_DFLASH=off` goes back to the MTP block.
-- **Requests.** Leave `--parallel` at 1. Several slots evict each other's
-  experts: two requests took 5.0 s together on two slots and 3.6 s one after
-  the other, and four took 10.7 s against 5.7 s.
+- **Requests.** `--parallel 2` to `8` decode requests together, each with up to
+  262,144 tokens, or what `-c` says, [as on a larger card](#qwen4-35b-a3b). The
+  conversations share GPU memory for 262,144 tokens and take it from the cached
+  experts as they grow. Requests also evict each other's experts, so more of them
+  gain less than on a larger card: the mix above decodes at 250 tok/s one request at
+  a time, 298 two at a time, 291 with four and 238 with eight. In 0.6.0 the slots
+  took all of that memory at the start, and requests finished sooner one after
+  another.
 - **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it
   in MiB. `ZINC_HOST_EXPERT_LAYERS=N` keeps the experts of the last N layers in
   system memory instead.

@@ -16,8 +16,8 @@
 // slots ZINC_KV_CACHE=f32 asks for instead.
 //
 // --sidecar attaches a NextN block, with which one request drafts, and two that
-// decode together. Serial must not draft, batched runs with ZINC_SLOT_MTP=0,
-// and a fourth server drafts:
+// decode together; a dflash.gguf beside the model drafts in its place. Serial
+// must not draft, batched runs with ZINC_SLOT_MTP=0, and a fourth server drafts:
 //   drafting --parallel N, the requests 150 ms apart, so that they decode alone
 //            and together by turns
 // Its replies must equal solo's too, and solo's row hashes must all be among
@@ -46,6 +46,7 @@
 // --context gives each slot that many tokens instead of the default. The Q8
 // slots share GPU memory for 262,144 positions: past it their K/V moves to
 // system memory and back as requests come and go, which must not change a bit.
+// On a card that the experts do not fit, they take turns in that memory too.
 // --device-tokens lowers that number for the slot servers, so that short
 // prompts are enough to make rows move.
 //
@@ -432,7 +433,8 @@ export async function validate(opts) {
   // solo: the plain one-slot decode, at the slots' context and cache format
   // (one slot at these contexts would otherwise resolve to F32), without
   // drafting or the prompt cache, which slots do not use either. The slot
-  // servers name a format only for F32, which is not their default.
+  // servers name a format only for F32, which is not their default. Batched turns
+  // off the drafter that lies beside the model or comes with --sidecar.
   const slotEnv = {
     ...(kv === 'f32' ? { ZINC_KV_CACHE: 'f32' } : {}),
     ...(opts.deviceTokens ? { ZINC_KV_DEVICE_TOKENS: String(opts.deviceTokens) } : {}),
@@ -456,7 +458,7 @@ export async function validate(opts) {
     {
       mode: 'batched',
       args: slotArgs,
-      env: { ...slotEnv, ...(opts.sidecar ? { ZINC_SLOT_MTP: '0' } : {}) },
+      env: { ...slotEnv, ZINC_SLOT_MTP: '0' },
     },
     { mode: 'drafting', args: slotArgs, env: slotEnv },
   ].filter(

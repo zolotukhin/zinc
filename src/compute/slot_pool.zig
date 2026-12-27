@@ -49,12 +49,13 @@ pub const SlotPool = struct {
     clock: u64 = 0,
 
     /// `n` slots of `context` positions without memory. `bufs` holds as many
-    /// buffers for each, slot after slot, and outlives the pool.
-    pub fn init(allocator: std.mem.Allocator, bufs: []paged_rows.Buf, n: u32, context: u32) !SlotPool {
+    /// buffers for each, slot after slot, and outlives the pool. A slot's first
+    /// whole step comes in pieces of `piece` positions, if that is not 0.
+    pub fn init(allocator: std.mem.Allocator, bufs: []paged_rows.Buf, n: u32, context: u32, piece: u32) !SlotPool {
         const each = @divExact(bufs.len, n);
         const slots = try allocator.alloc(PagedRows, n);
         errdefer allocator.free(slots);
-        for (slots, 0..) |*p, i| p.* = .{ .bufs = bufs[i * each ..][0..each], .max = context, .device = context, .least = 0 };
+        for (slots, 0..) |*p, i| p.* = .{ .bufs = bufs[i * each ..][0..each], .max = context, .device = context, .least = 0, .piece = piece };
         const used = try allocator.alloc(u32, n);
         errdefer allocator.free(used);
         @memset(used, 0);
@@ -165,7 +166,7 @@ pub const SlotPool = struct {
     }
 
     /// The bytes of K/V rows that change places with `span`.
-    fn moveBytes(self: *const SlotPool, span: Span) u64 {
+    pub fn moveBytes(self: *const SlotPool, span: Span) u64 {
         var sum: u64 = 0;
         for (self.slots[span.slot].bufs) |b| if (b.spills) {
             sum += b.bytes(span.to) - b.bytes(span.from);
