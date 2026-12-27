@@ -100,8 +100,8 @@ as unknown. See [Run models and connect apps](RUNNING_ZINC.md) for the complete 
   batched worker; model and memory constraints still apply.
 - `/v1/embeddings`, `/v1/audio/*`, fine-tuning and the OpenAI batch
   API are not implemented. Batched GPU decode is separate from the batch API.
-- Qwen4 35B-A3B and Muse Glimmer 1.5 on ROCm read [pictures](#pictures), in builds
-  after 0.6.0. Every other model answers a request that has some with a 400.
+- Qwen4 35B-A3B and Muse Glimmer 1.5 on ROCm read [pictures](#pictures), since
+  0.7.0. Every other model answers a request that has some with a 400.
 - On Vulkan/Metal the raw `/v1/completions` route ignores sampling controls;
   use chat there. On HIP, Qwen4 samples on both routes; other ROCm/CUDA models
   are greedy on both.
@@ -214,7 +214,7 @@ Generate a chat completion from a message list.
 Both chat token-limit names use the same budget. If both are non-null, their
 values must agree; conflicting limits return HTTP 400 before inference. Without
 either, a ROCm/CUDA reply goes on until the model ends it or the context is full
-in builds after 0.6.0; up to 0.6.0 it stopped after 256 tokens. Start the server
+since 0.7.0; before, it stopped after 256 tokens. Start the server
 with `-n` to set another limit for such requests. Vulkan/Metal stop after 256.
 Raw `/v1/completions` uses `max_tokens`, or else `-n`, or else 256.
 
@@ -241,7 +241,7 @@ Send any system message, even a short one, to replace it.
 
 ### Pictures
 
-In builds after 0.6.0, two models read pictures on ROCm: Qwen4 35B-A3B
+Since 0.7.0, two models read pictures on ROCm: Qwen4 35B-A3B
 ([setup, sizes and speed](ROCM.md#pictures)) and Muse Glimmer 1.5
 ([the same for it](ROCM_GLIMMER.md#pictures)). A picture is a block in a message's
 `content`, in the place where the model shall see it, also in a tool's result:
@@ -277,7 +277,7 @@ In builds after 0.6.0, two models read pictures on ROCm: Qwen4 35B-A3B
   URL itself.
 
 `capabilities.image_input` in `/health` and `/v1/capabilities` says whether the
-loaded model reads pictures, and in builds after 0.6.0 its `input_modalities` in
+loaded model reads pictures, and since 0.7.0 its `input_modalities` in
 `/v1/models` lists `image`. A model that does not answers with a 400 instead of
 leaving them out.
 

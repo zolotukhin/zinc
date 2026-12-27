@@ -56,7 +56,8 @@ still requires its usual opt-in and the runtime's architecture checks.
 ROCm starts with `qwen35-9b-q4k-m`.
 
 The ROCm catalog probe now derives its AMD profile from the native gfx target
-and total VRAM, with free VRAM used separately for fit. It no longer uses the
+and total VRAM. Since 0.7.0 it judges fit by that total less the 272 MiB that HIP
+and hipBLAS hold, not by the VRAM that is free. It no longer uses the
 CUDA/NVIDIA profile. Known RDNA4 targets map to their existing VRAM tiers;
 other AMD targets remain unqualified. AMD lists the R9700 as RDNA4 / `gfx1201`
 in its [GPU specifications](https://rocm.docs.amd.com/en/latest/reference/gpu-specs.html).
@@ -64,7 +65,8 @@ This classification does not qualify additional cards.
 
 GPU capability caches are separated by runtime backend and checked against a
 versioned backend field. Legacy files are retained for rollback to older
-binaries; this runtime ignores them and creates its own cache. Models,
+binaries; this runtime ignores them and creates its own cache. The ROCm build keeps
+none since 0.7.0 and asks the card each time. Models,
 active selection and download caches stay in their existing locations.
 
 Until its removal, stable publication checked the starter's explicit Vulkan

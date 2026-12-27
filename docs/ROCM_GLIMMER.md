@@ -29,7 +29,7 @@ the next pull, and until then the log says so. For a model given with `-m`, name
 drafter's file with `ZINC_DFLASH=/path/to/file.gguf`. Without a drafter the engine still
 runs, a token at a time, at 45 tok/s.
 
-Builds after 0.6.0 also install Meta's picture encoder (1.7 GB) as `vision.gguf`, for
+Since 0.7.0 the pull also installs Meta's picture encoder (1.7 GB) as `vision.gguf`, for
 [pictures](#pictures). `ZINC_VISION_FILE` names its file for a model given with `-m`.
 
 The log then says `Block drafter loaded: trees of up to 63 drafts a cycle`,
@@ -147,7 +147,7 @@ a time and 603 four at a time, with the same replies.
 
 ## Pictures
 
-In builds after 0.6.0, a request can hold pictures: PNG, JPEG, WebP or GIF files as
+Since 0.7.0, a request can hold pictures: PNG, JPEG, WebP or GIF files as
 `data:` URLs in a message ([API](API.md#pictures)), or added in the
 [browser chat](RUNNING_ZINC.md#browser-chat).
 

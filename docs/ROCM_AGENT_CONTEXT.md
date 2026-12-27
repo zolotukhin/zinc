@@ -192,7 +192,7 @@ of 16 GB, on 2026-12-27 and with the replies of a full read as well:
 
 Its turns go on from any token, so only what is new in them is read.
 
-Qwen4 on the same card with its whole window, in builds after 0.6.0 (2026-12-27):
+Qwen4 on the same card with its whole window, the default since 0.7.0 (2026-12-27):
 
 | Request                    | What came between                     | Reading it all |    Now |
 | -------------------------- | ------------------------------------- | -------------: | -----: |

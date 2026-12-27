@@ -298,7 +298,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         question: 'Which Qwen model should I use for OpenCode local coding?',
-        answer: 'Start with a Qwen/ChatML-family model because ZINC validates thinking and tool calling on that template family. Use Qwen3.5 9B for setup tests. On a 32 GB Radeon AI PRO R9700 with the 0.6.0 HIP archive, serve Qwen4 35B-A3B, ZINC\'s main model, with its 393,216-token default context.',
+        answer: 'Start with a Qwen/ChatML-family model because ZINC validates thinking and tool calling on that template family. Use Qwen3.5 9B for setup tests. On a 32 GB Radeon AI PRO R9700 with the 0.7.0 HIP archive, serve Qwen4 35B-A3B, ZINC\'s main model, with its 1,048,576-token default context.',
       },
       {
         question: 'Should I expose the GPU server directly to OpenCode?',
@@ -590,7 +590,7 @@ export const topicHubs: TopicHub[] = [
       },
       {
         question: 'Can I run the managed model on Intel Arc?',
-        answer: 'The Arc Pro B70 Vulkan qualification includes Qwen 3.8. ZINC 0.1.1 fixes managed-model selection for the Intel profile omitted from 0.1.0. Install 0.1.1 or later and keep MTP disabled.',
+        answer: 'It runs with the Vulkan build, with one known fault up to 0.7.0: prompts of 16 tokens or more are read inaccurately on Intel cards. Set ZINC_BATCHED_PREFILL=0, which reads a prompt one token at a time and is slower. Install 0.1.1 or later and keep MTP disabled.',
       },
       {
         question: 'Does a 262,144-token model window mean I can use it immediately?',

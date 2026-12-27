@@ -93,7 +93,7 @@ const themes = { light: 'github-light-high-contrast', dark: 'github-dark-high-co
       <thead><tr><th scope="col">Hardware</th><th scope="col">Path</th><th scope="col">What to expect</th></tr></thead>
       <tbody>
         <tr><th scope="row">Radeon AI PRO R9700, 32 GB</th><td>Linux ROCm; Vulkan (legacy)</td><td>Published Qwen 3.8 measurements and release validation on both. Use the ROCm package; Vulkan is the legacy AMD path.</td></tr>
-        <tr><th scope="row">Intel Arc Pro B70</th><td>Linux Vulkan</td><td>The model passed GPU qualification. ZINC 0.1.1 includes the managed-selection fix for the missing 0.1.0 Intel profile; keep MTP off.</td></tr>
+        <tr><th scope="row">Intel Arc Pro B70</th><td>Linux Vulkan</td><td>Known fault up to 0.7.0: prompts of 16 tokens or more are read inaccurately. Set <code>ZINC_BATCHED_PREFILL=0</code>, which reads a prompt one token at a time and is slower. Keep MTP off.</td></tr>
         <tr><th scope="row">Apple Silicon</th><td>Metal preview</td><td>Listed in the managed catalog, with earlier benchmark data. macOS remains an unsigned preview with no stable binary release.</td></tr>
         <tr><th scope="row">NVIDIA</th><td>Experimental CUDA</td><td>Source-only backend. There is no qualified Qwen 3.8 NVIDIA release path in this guide.</td></tr>
       </tbody>

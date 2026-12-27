@@ -52,6 +52,11 @@ The Intel release gate (Arc Pro B70, Linux Vulkan archive) qualifies Qwen 3.8
 9B, Qwen 3.6 27B and Qwen3 0.6B Q8_0. Qwen 3.5 and 3.6 are no longer
 benchmarked, and Qwen3 0.6B has left the catalog.
 
+That gate missed a fault that every version up to 0.7.0 has: on Intel cards the two
+27B models read prompts of 16 tokens or more inaccurately. Set
+`ZINC_BATCHED_PREFILL=0` for them, which is slower
+([figures](INTEL_PERFORMANCE.md)).
+
 Gemma 4 26B-A4B MoE and Gemma 4 31B Q4_K_M stay in the Intel catalog and
 benchmarks but no longer gate releases. The
 [0.1.0 release](https://github.com/zolotukhin/zinc/releases/tag/v0.1.0) also

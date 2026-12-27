@@ -14,21 +14,20 @@ The table records the configured context and shows the failure reason when a
 model or workload cannot run. Each rate is the median of three or more requests
 after one warmup; a row's details give the count.
 
-The R9700 ROCm rows were measured on December 26, 2026: ZINC `main` at
-`0dc174a1`, Inkling at `1bc3e977`, under ROCm 10.2.0, each model with its
-whole default context (393,216 tokens for Qwen4, 262,144 for the others) and with
-prompt caching off. The host was quiet: its load average before and after the runs
-was at most 1.3 on 16 threads. Each rate is the median of nine requests in three
-rounds.
+The R9700 ROCm rows were measured on December 27, 2026: ZINC `main` at `adc4dcf1`,
+under ROCm 10.2.0, each model with its whole default context (1,048,576 tokens for
+Qwen4, 524,288 for Muse Glimmer, 262,144 for the others) and with prompt caching
+off. Each rate is the median of nine requests in three rounds.
 
 - **Drafting changed no text.** With it on, every model wrote byte for byte what it
   wrote with it off, on all four prompts.
-- **Qwen4 35B-A3B** drafted with its DFlash2 block drafter. It decoded at
-  155–156 tok/s with drafting off and at 248–319 tok/s with it on.
+- **Qwen4 35B-A3B** drafted with its DFlash2 block drafter. It decoded at 156–157
+  tok/s with drafting off and at 257–360 tok/s with it on.
 - **Muse Glimmer 1.5 30B** ran on its [packed engine](ROCM_GLIMMER.md) with Meta's
-  block drafter: 45 tok/s with drafting off and 119–154 with it on.
+  block drafter: 45 tok/s with drafting off and 110–172 with it on.
 - **Inkling 2 Mini** drafted with DSpark: 87–90 and 91–103 tok/s.
-- **Qwen 3.8 27B** drafted with the MTP head in its model file: 32–33 and 64–77 tok/s.
+- **Qwen 3.8 27B** drafted with the MTP head in its model file: 32–33 and 64–77
+  tok/s.
 - **Inkling 2 Mini and Muse Glimmer** received pre-rendered raw prompts. The
   Inkling prompt sets thinking effort to zero and ends at the start of the
   model's text response. The Muse Glimmer prompt uses its low-reasoning user
@@ -36,15 +35,14 @@ rounds.
   [Inkling benchmark archive](https://zolotukhin.ai/blog/inkling-2-mini-amd/benchmark-results.json).
 
 The RX 9070 XT ROCm rows were measured on December 27, 2026, with ZINC `main` at
-`356caa03`, Qwen4 at `cdac0404`, under ROCm 10.2.0 and Linux 7.3, over PCIe 4.0 x16.
-The protocol was the same, and the load average of the 32-thread host was at most
-1.5.
+`356caa03`, Qwen4 35B-A3B at `cdac0404`, under ROCm 10.2.0 and Linux 7.3, over PCIe
+4.0 x16. The protocol was the same.
 
 - **Contexts:** 1,048,576 tokens for Qwen4, 262,144 for Muse Glimmer, 24,576 for
   Inkling and 11,264 for Qwen 3.8.
-- **Qwen4 35B-A3B** kept its routed experts in system memory and those used last on
-  the card, and drafted with its block drafter: 135–144 tok/s with drafting off and
-  229–276 with it on.
+- **Qwen4 35B-A3B** kept its routed experts in system memory and those it needs most
+  on the card, and drafted with its block drafter: 135–144 tok/s with drafting off
+  and 229–276 with it on.
 - **Muse Glimmer 1.5 30B** ran on its packed engine: 45 and 120–156 tok/s.
 - **Inkling 2 Mini** (84–86 tok/s) and **Qwen 3.8 27B** (32) nearly fill the card
   and were measured without a drafter.

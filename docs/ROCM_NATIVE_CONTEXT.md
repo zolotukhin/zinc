@@ -300,7 +300,7 @@ mean and largest |Δ log p| of llama.cpp's top token.
 | Qwen 3.6 27B           | 25.5 / 29.2 GiB | 957 / 863 / 536 / 353 tok/s         | 31.8 / 27.8 / 19.3 / 14.0 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.17 max |
 | Qwen 3.8 27B, NextN on | 27.0 / 30.8 GiB | 1,436 / 1,338 / 995 / 741 tok/s     | 70.4 / 47.2 / 23.7 / 18.3 tok/s     | 9 of 9         | 32/32, 0.012 mean, 0.14 max |
 
-The prefill of the 9B and of 3.8 27B was measured again after 0.6.0, on prompts of
+The prefill of the 9B and of 3.8 27B was measured again for 0.7.0, on prompts of
 4,081, 29,251, 121,061 and 243,404 tokens: the longest takes the 27B 328 seconds.
 Everything else, and the 3.6 row, is from before 0.5.0. The 3.8 row drafts with
 its NextN block. With `ZINC_MTP=0` its 128K reply is the same text and decodes at
@@ -508,11 +508,11 @@ Q8 bytes  = tokens × 11 layers × 2 × (2 × 256 / 32) × 36
 |           393,216 | 16.5 GiB | 4.64 GiB |
 |           524,288 |   22 GiB | 6.19 GiB |
 
-In builds after 0.6.0 the MTP block is not loaded where the block drafter drafts,
+Since 0.7.0 the MTP block is not loaded where the block drafter drafts,
 which is the default. That leaves the 10 layers, and each figure above is 9%
 smaller.
 
-The managed id starts at the model's whole 1,048,576 tokens in builds after 0.6.0
+The managed id starts at the model's whole 1,048,576 tokens since 0.7.0
 (393,216 in 0.5.1 and 0.6.0), of which the card holds the cache of the first 262,144.
 [Contexts past 262,144 tokens](#contexts-past-262144-tokens) has the
 measurements.
@@ -701,7 +701,7 @@ At `-c 393216` a 387,090-token prompt took 68.8 s and at `-c 524288` a
 ### Past what the card holds
 
 Qwen4 was trained for 1,048,576 tokens, and that is what the managed id starts with
-in builds after 0.6.0. ZINC keeps the K/V of the first 262,144 tokens in device
+since 0.7.0. ZINC keeps the K/V of the first 262,144 tokens in device
 memory and the rest in pinned system memory, and does the same for any `-c` past
 what fits beside the weights (with fewer tokens on the card when something else
 holds part of it). More would fit, but the F16
@@ -748,7 +748,7 @@ greedy reply of 128 tokens, the last one of 41:
 
 Both servers recalled all three codes planted in the longest prompt. With MTP the
 server held 27.8 GiB after loading and peaked at 31.4 GiB, the MTP block included;
-without it, as in builds after 0.6.0, the figures are 26.7 and 30.3 GiB. At `-c 393216`, whose
+without it, the default since 0.7.0, the figures are 26.7 and 30.3 GiB. At `-c 393216`, whose
 cache is all on the card (28.6 and 31.5 GiB), the first four prompts read at
 10,387, 9,887, 9,722 and 9,339 tok/s and decoded at 261, 266, 245 and 252 tok/s:
 the longer window costs shorter prompts nothing to speak of, and a reply behind
