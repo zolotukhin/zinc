@@ -9,9 +9,13 @@ const log = std.log.scoped(.http);
 
 /// Hard ceiling on a request body once it no longer fits the inline header
 /// buffer. Generous for large multi-turn chat histories, long prompts on
-/// the biggest supported context lengths and a few photos, while still bounding
-/// worst-case per-connection memory against a hostile Content-Length.
-const max_overflow_body_bytes = 64 * 1024 * 1024;
+/// the biggest supported context lengths and the hundreds of screenshots that a
+/// million tokens can have, while still bounding worst-case per-connection
+/// memory against a hostile Content-Length.
+const max_overflow_body_bytes = 256 * 1024 * 1024;
+
+/// How long the rest of a refused body is taken in.
+const refused_body_ns = 30 * std.time.ns_per_s;
 
 /// Active client connection with request/response capabilities.
 /// Wraps a TCP stream and provides helpers for reading HTTP requests
@@ -85,28 +89,17 @@ pub const Connection = struct {
             }
         }
 
-        // Extract Content-Length
         var content_length: usize = 0;
+        // The client holds the body back until it hears that it may send it.
+        var client_waits = false;
         var line_start: usize = first_line_end + 2;
         while (line_start < hdr_end) {
             const line_end = std.mem.indexOf(u8, header_str[line_start..], "\r\n") orelse break;
             const line = header_str[line_start .. line_start + line_end];
-            if (line.len > 16 and (line[0] == 'C' or line[0] == 'c')) {
-                // Case-insensitive Content-Length check
-                const lower = "content-length: ";
-                if (line.len > lower.len) {
-                    var matches = true;
-                    for (lower, 0..) |lc, ci| {
-                        const hc = if (line[ci] >= 'A' and line[ci] <= 'Z') line[ci] + 32 else line[ci];
-                        if (hc != lc) {
-                            matches = false;
-                            break;
-                        }
-                    }
-                    if (matches) {
-                        content_length = std.fmt.parseInt(usize, std.mem.trim(u8, line[lower.len..], " \t"), 10) catch 0;
-                    }
-                }
+            if (headerValue(line, "content-length")) |value| {
+                content_length = std.fmt.parseInt(usize, value, 10) catch 0;
+            } else if (headerValue(line, "expect")) |value| {
+                client_waits = std.ascii.eqlIgnoreCase(value, "100-continue");
             }
             line_start += line_end + 2;
         }
@@ -114,13 +107,18 @@ pub const Connection = struct {
         // Read remaining body if needed
         const body_already = total - hdr_end;
         if (body_already < content_length) {
+            if (content_length > max_overflow_body_bytes) {
+                self.refuseBody(content_length, content_length - body_already, client_waits);
+                return error.RequestTooLarge;
+            }
+            // curl waits a second for this before it sends a large body.
+            if (client_waits) try host_io.writeSocketAll(self.stream, "HTTP/1.1 100 Continue\r\n\r\n");
             const remaining = content_length - body_already;
             const buf_remaining = self.read_buf.len - total;
             if (remaining > buf_remaining) {
                 // Body doesn't fit what's left of the inline buffer: spill
                 // the whole body into a heap allocation instead of failing
                 // outright, bounded by max_overflow_body_bytes.
-                if (content_length > max_overflow_body_bytes) return error.RequestTooLarge;
                 const owned = try self.allocator.alloc(u8, content_length);
                 errdefer self.allocator.free(owned);
                 @memcpy(owned[0..body_already], self.read_buf[hdr_end..total]);
@@ -151,6 +149,25 @@ pub const Connection = struct {
         return Request{ .method = method, .path = path, .body = body };
     }
 
+    /// Say that the body is too large, and take what the client is still sending:
+    /// a connection closed before that is reset, and the client loses the answer.
+    fn refuseBody(self: *Connection, length: usize, unread: usize, client_waits: bool) void {
+        const mib = 1 << 20;
+        var buf: [128]u8 = undefined;
+        const message = std.fmt.bufPrint(&buf, "The request has {d} MiB; this server takes {d} MiB at the most.", .{ (length - 1) / mib + 1, max_overflow_body_bytes / mib }) catch return;
+        self.sendError(413, "invalid_request_error", message) catch return;
+        if (client_waits) return;
+        const timer = host_io.Timer.start() catch return;
+        var left = unread;
+        while (left > 0 and timer.read() < refused_body_ns) {
+            var ready = [_]std.posix.pollfd{.{ .fd = self.stream.socket.handle, .events = std.posix.POLL.IN, .revents = 0 }};
+            if ((std.posix.poll(&ready, 1000) catch return) == 0) return;
+            const n = host_io.readSocket(self.stream, &self.read_buf) catch return;
+            if (n == 0) return;
+            left -|= n;
+        }
+    }
+
     /// Send a JSON response with the given HTTP status code.
     /// @param self Active connection to write to.
     /// @param status HTTP status code (200, 400, 404, etc.).
@@ -163,6 +180,7 @@ pub const Connection = struct {
             400 => "Bad Request",
             404 => "Not Found",
             409 => "Conflict",
+            413 => "Content Too Large",
             429 => "Too Many Requests",
             500 => "Internal Server Error",
             503 => "Service Unavailable",
@@ -269,6 +287,13 @@ pub const Connection = struct {
         self.stream.close(host_io.io);
     }
 };
+
+/// The value of a header line that has this name, in whatever case.
+fn headerValue(line: []const u8, name: []const u8) ?[]const u8 {
+    const colon = std.mem.indexOfScalar(u8, line, ':') orelse return null;
+    if (!std.ascii.eqlIgnoreCase(line[0..colon], name)) return null;
+    return std.mem.trim(u8, line[colon + 1 ..], " \t");
+}
 
 /// HTTP request method parsed from the request line.
 /// `UNKNOWN` is the fallback for any method not explicitly handled by the server.
@@ -535,19 +560,52 @@ test "readRequest spills a body larger than the inline buffer onto the heap" {
     conn.close();
 }
 
-test "readRequest rejects a Content-Length beyond the overflow cap" {
+test "a body beyond the overflow cap gets a 413, also while the client is sending it" {
+    for ([_][]const u8{ "", "Expect: 100-continue\r\n" }) |waits| {
+        const pair = try loopbackPair();
+        defer pair.client.close(host_io.io);
+        const sender = try std.Thread.spawn(.{}, struct {
+            fn run(client: std.Io.net.Stream, extra: []const u8) !void {
+                var header_buf: [160]u8 = undefined;
+                try host_io.writeSocketAll(client, try std.fmt.bufPrint(&header_buf, "POST /v1/chat/completions HTTP/1.1\r\n{s}Content-Length:{d}\r\n\r\n", .{ extra, max_overflow_body_bytes + 1 }));
+                const part: [65536]u8 = @splat('a');
+                if (extra.len == 0) for (0..64) |_| try host_io.writeSocketAll(client, &part);
+            }
+        }.run, .{ pair.client, waits });
+        var conn = Connection{ .stream = pair.server, .allocator = std.testing.allocator };
+        try std.testing.expectError(error.RequestTooLarge, conn.readRequest());
+        conn.close();
+        sender.join();
+        var answer: [512]u8 = undefined;
+        var len: usize = 0;
+        while (len < answer.len) {
+            const n = try host_io.readSocket(pair.client, answer[len..]);
+            if (n == 0) break;
+            len += n;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, answer[0..len], "HTTP/1.1 413 Content Too Large\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, answer[0..len], "The request has 257 MiB; this server takes 256 MiB at the most.") != null);
+    }
+}
+
+test "a client that asks first hears that it may send its body" {
     const pair = try loopbackPair();
-    defer pair.server.close(host_io.io);
     defer pair.client.close(host_io.io);
-
-    var header_buf: [128]u8 = undefined;
-    const header = try std.fmt.bufPrint(
-        &header_buf,
-        "POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {d}\r\n\r\n",
-        .{max_overflow_body_bytes + 1},
-    );
-    try host_io.writeSocketAll(pair.client, header);
-
+    const client = try std.Thread.spawn(.{}, struct {
+        fn run(stream: std.Io.net.Stream) !void {
+            try host_io.writeSocketAll(stream, "POST /v1/chat/completions HTTP/1.1\r\nexpect: 100-Continue\r\nCONTENT-LENGTH: 70000\r\n\r\n");
+            const go = "HTTP/1.1 100 Continue\r\n\r\n";
+            var answer: [go.len]u8 = undefined;
+            var len: usize = 0;
+            while (len < go.len) len += try host_io.readSocket(stream, answer[len..]);
+            if (!std.mem.eql(u8, go, &answer)) return error.WrongAnswer;
+            const body: [70000]u8 = @splat('a');
+            try host_io.writeSocketAll(stream, &body);
+        }
+    }.run, .{pair.client});
     var conn = Connection{ .stream = pair.server, .allocator = std.testing.allocator };
-    try std.testing.expectError(error.RequestTooLarge, conn.readRequest());
+    defer conn.close();
+    const req = try conn.readRequest();
+    client.join();
+    try std.testing.expectEqual(70000, req.body.len);
 }

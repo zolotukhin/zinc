@@ -589,7 +589,8 @@ pub fn handleConnection(
 ) !void {
     const request = conn.readRequest() catch |err| {
         log.warn("Failed to parse request: {s}", .{@errorName(err)});
-        conn.sendError(400, "invalid_request_error", "Malformed HTTP request") catch {};
+        // One that is too large has its answer.
+        if (err != error.RequestTooLarge) conn.sendError(400, "invalid_request_error", "Malformed HTTP request") catch {};
         return;
     };
 

@@ -1296,6 +1296,8 @@ pub const ForwardGlimmer = struct {
             self.encoder = try vision.Encoder.init(self.allocator, self.ctx, self.vision_path orelse return error.PicturesUnavailable);
             log.info("Picture encoder ready in {d:.0} ms; its weights stay in host memory", .{@as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms});
         }
+        const pixels = try p.open(self.allocator);
+        defer p.close(self.allocator, pixels);
         if (self.staged.len == 0) self.staged = try buffer.allocHost(f32, max_rows * width);
         if (self.pictured.handle == null) self.pictured = try buffer.createBuffer(self.ctx, max_rows * width * @sizeOf(f32));
         var layout = try vision.Layout.init(self.allocator, 2 * p.rows, 2 * p.columns);
@@ -1310,7 +1312,7 @@ pub const ForwardGlimmer = struct {
         defer self.matrices.set(usual) catch |err| log.err("Matrices stay away after a picture: {s}", .{@errorName(err)});
         self.matrices.stop();
         defer self.matrices.restart();
-        try self.encoder.?.encode(&layout, p.pixels, rows);
+        try self.encoder.?.encode(&layout, pixels, rows);
         log.info("Picture of {d} x {d} tokens read in {d:.0} ms", .{ p.columns, p.rows, @as(f64, @floatFromInt(timer.lap())) / std.time.ns_per_ms });
     }
 

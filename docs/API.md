@@ -260,8 +260,9 @@ In builds after 0.6.0, two models read pictures on ROCm: Qwen4 35B-A3B
 - **Where it is.** In the request itself, as base64 in a `data:` URL. The server
   fetches nothing from the web and opens no files, so another URL gets a 400.
 - **Files.** PNG and JPEG, of up to 64 million pixels and 30,000 along a side. A
-  request can have 64 MiB. Another format, a damaged file and pictures that
-  do not fit the context get a 400 that says which picture it was.
+  request can have 256 MiB, and a larger one gets a 413. Another format, a damaged
+  file and pictures that do not fit the context get a 400 that says which picture it
+  was.
 - **Tokens.** Qwen4 reads a token for every 32 by 32 pixels, Glimmer for every 28 by
   28, 4,096 for a picture at the most, and a larger one is made smaller. `"detail"`
   beside the `url` changes that: `"low"` limits it to 256, and `"high"` lets Qwen4 read

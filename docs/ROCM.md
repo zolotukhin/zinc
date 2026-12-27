@@ -507,7 +507,9 @@ The first picture after a start takes 0.25 s more, for the encoder's weights.
 - **Long conversations.** Pictures can stand anywhere in the context, and a
   conversation with pictures comes back like any other, with one slot and with several.
   The last 256 MiB of encoded pictures, about 32,000 tokens' worth, also stay in system
-  memory, for a prompt that has to be read again.
+  memory, for a prompt that has to be read again. A client sends all pictures of a
+  conversation with every turn, up to 256 MiB in all; the server knows those files and
+  does not decode them again.
 - **Drafts** work as in any other text.
 - **Not read:** videos, and pictures by a web address.
 
