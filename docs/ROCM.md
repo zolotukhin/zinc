@@ -60,7 +60,7 @@ The release reference is the Radeon AI PRO R9700 (`gfx1201`) with Linux kernel
 7.2.2. That kernel version records the measured machine; it is not a fixed build
 requirement. The running `amdgpu` driver, ROCr runtime and ROCm userspace must
 support the same GPU target. This evidence does not qualify every RDNA4
-card. See the [0.6.0 release results](/zinc/validation/release-candidate-0.6.0.json).
+card. See the [0.7.0 release results](/zinc/validation/release-candidate-0.7.0.json).
 
 ## Select a GPU
 
@@ -110,8 +110,8 @@ Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
 asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
 past 131,072 tokens, or at its default, unless it asks for more; those slots
 keep F32 K/V at the context that fits beside each other. Since 0.6.0,
-Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md). In builds after
-0.6.0 that has four slots of 524,288 tokens, which
+Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md). Since 0.7.0 that
+has four slots of 524,288 tokens, which
 [share the memory](ROCM_GLIMMER.md#several-requests) of a 16 GB card, and
 [reads pictures](ROCM_GLIMMER.md#pictures), as [Qwen4 does](#pictures). On the ordinary engine,
 which `ZINC_GLIMMER_PACKED=0` selects, it has one slot; given `--parallel`, each gets 2,048 tokens
@@ -164,24 +164,25 @@ runs, so replies are the same wherever the experts sit.
   limit too, and the 11.5 GB n-gram table wants page cache besides. With less, whole layers of experts move to system
   memory instead: decode drops to about 20 tok/s, without drafting, and the
   default context to about 110,000 tokens.
-- **Context.** The default is the model's whole window, 1,048,576 tokens, in
-  builds after 0.6.0 (393,216 in 0.6.0). K/V memory is taken from the cached
+- **Context.** The default is the model's whole window, 1,048,576 tokens,
+  since 0.7.0 (393,216 in 0.6.0). K/V memory is taken from the cached
   experts as a conversation grows, so the long default costs a short chat
   nothing. Past 262,144 tokens a conversation takes system memory instead, up to
   8.4 GiB for the whole window, and about 4,400 experts stay on the card. With
   less system memory available the server starts with a shorter context and logs
   it.
 - **Drafting.** The block drafter drafts here too, where 0.6.0 used the MTP
-  block. In a mix of eight kinds of tasks at temperature 0.7, JSON decodes at 438
-  instead of 293 tok/s, code at 306 instead of 252, math at 353 instead of 289 and
-  prose at 188 instead of 193. All 22,150 tokens together take 7% less time, and
-  every reply is the same. `ZINC_DFLASH=off` goes back to the MTP block.
+  block. In a mix of eight kinds of tasks at temperature 0.7, JSON decodes at 504
+  tok/s, math at 412, code at 350 and prose at 207, medians of 20 replies each. The
+  MTP block reached 293, 289, 252 and 193 in an earlier build, over six other replies
+  each. Which of the two drafts does not change a reply. `ZINC_DFLASH=off` goes back
+  to the MTP block.
 - **Requests.** `--parallel 2` to `8` decode requests together, each with up to
   262,144 tokens, or what `-c` says, [as on a larger card](#qwen4-35b-a3b). The
   conversations share GPU memory for 262,144 tokens and take it from the cached
   experts as they grow. Requests also evict each other's experts, so more of them
-  gain less than on a larger card: the mix above decodes at 273 tok/s one request at
-  a time, 342 two at a time, 370 with four and 342 with eight. In 0.6.0 the slots
+  gain less than on a larger card: the mix above decodes at 331 tok/s one request at
+  a time, 346 two at a time, 375 with four and 351 with eight. In 0.6.0 the slots
   took all of that memory at the start, and requests finished sooner one after
   another.
 - **Settings.** `ZINC_EXPERT_CACHE=0` turns the cache off, and a number caps it
@@ -287,25 +288,26 @@ The upstream Q4_K_M is published as three split parts. `zinc model pull`
 streams them into one `model.gguf`, byte for byte as `llama-gguf-split --merge`
 writes it, and checks the merged file's SHA256. No second copy is staged. It
 also installs the Q8_0 MTP draft block as `mtp.gguf` beside the model, since 0.6.0
-the block drafter (below) as `dflash.gguf`, and in builds after 0.6.0 the encoder
+the block drafter (below) as `dflash.gguf`, and since 0.7.0 the encoder
 for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
 
 - **Memory.** About 21 GB of weights go to the card, plus 0.2 GB for the block
-  drafter. In builds after 0.6.0 the MTP block stays in its file where that one
+  drafter. Since 0.7.0 the MTP block stays in its file where that one
   drafts, which leaves 1.2 GiB more of the card free. The 11.5 GB per-layer
   n-gram table stays in the file mapping and is read from host memory. Leave
   that much RAM for the page cache.
 - **Context.** The managed id defaults to the model's whole window, 1,048,576
-  tokens, in builds after 0.6.0 (393,216 in 0.6.0). Past 131,072 tokens the KV
+  tokens, since 0.7.0 (393,216 in 0.6.0). Past 131,072 tokens the KV
   cache is Q8 (below). The cache of the first 262,144 tokens is on the card. A
   longer conversation keeps the rest in pinned system memory, which it takes as
   it grows, 8.4 GiB for the whole window, and gives back when a shorter one
   follows
   ([Past what the card holds](ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
   On the R9700, 26.7 GiB is held after loading, run-time scratch included, and
-  the F16 weight cache for prompt processing brings that to 30.3 GiB. A 392,959-token prompt prefills in 42.4 s, one of 1,015,125
-  tokens in 129.8 s, and codes planted at 10%, 50% and 90% of the longer one were
-  all recalled. A prompt that does not fit the window is refused with HTTP 400.
+  the F16 weight cache for prompt processing brings that to 30.3 GiB. A
+  392,959-token prompt prefills in 41.8 s, one of 1,015,125 tokens in 128.3 s, and
+  codes planted at 10%, 50% and 90% of the longer one were all recalled. A prompt
+  that does not fit the window is refused with HTTP 400.
 - **Less system memory.** The default takes only as much context as leaves 5 GiB
   of the available system memory free, so a host with less than 13.4 GiB available
   starts with a shorter one, and the log names the size. Below about 6.5 GiB it is
@@ -379,7 +381,7 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
 - **Block drafter.** Since 0.6.0, `zinc model pull` also installs a
   DFlash2 drafter, five small layers that propose seven tokens in one pass. It
   drafts in place of the MTP block with one request slot (or on the command
-  line), and in builds after 0.6.0 with several slots too.
+  line), and since 0.7.0 with several slots too.
   For a model that is already installed, pull it again: only the drafter, 431 MB,
   is downloaded. `ZINC_DFLASH=off` goes back to the MTP block, and for a GGUF
   loaded by path `ZINC_DFLASH` names the drafter's file. It is
@@ -410,14 +412,14 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   context and cache format, bit for bit. A request that asks for a
   temperature samples with its own sampler and seed (see Sampling), so a
   seeded reply does not depend on which requests share its passes. Since
-  0.6.0 the slots also draft, while one to six requests decode. In builds after
-  0.6.0 the block drafter proposes for all of them at once, however many decode:
+  0.6.0 the slots also draft, while one to six requests decode. Since
+  0.7.0 the block drafter proposes for all of them at once, however many decode:
   seven tokens for each of up to three requests and three for each of four to
   eight. Up to sixteen rows then go through the model in one pass, each request's
   last token and the proposals most likely to be right. On the R9700 a mix of
-  coding, math, writing and chat tasks at temperature 0.7 decodes at 333 tok/s for
-  one request on an 8-slot server, 440 for two, 521 for four and 588 for eight,
-  instead of 0.6.0's 280, 347, 451 and 487. Every reply is the same with and
+  coding, math, writing and chat tasks at temperature 0.7 decodes at 336 tok/s for
+  one request on an 8-slot server, 448 for two, 527 for four and 597 for eight,
+  instead of 0.6.0's 279, 347, 451 and 487. Every reply is the same with and
   without drafts, whichever requests come and go. The [decode
   notes](ROCM_QWEN4_DECODE_NOTES.md#block-drafts-for-several-requests) have more.
   `ZINC_SLOT_PASS_ROWS=8` keeps passes at eight rows.
@@ -448,13 +450,13 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   prompt's own came after 24.2 s instead of 19.3.
   `ZINC_PROMPT_TURN_MS` sets the time to read (300), of which the replies get a
   third; 0 reads every prompt to its end first, as 0.5.1 does.
-  On the R9700, 2, 4 and 8 slots hold 26.4, 27.1 and 27.7 GiB once loaded, the
+  On the R9700, 2, 4 and 8 slots hold 26.4, 27.0 and 27.6 GiB once loaded, the
   drafter and all the memory they share included. Prompts then fill the F16 weight cache, up to
-  31.6 GiB of 31.9 at most. On 2026-12-26, eight 512-token replies after 57- to
-  61-token prompts decode at 573 tok/s in total, counting the tokens all
-  clients receive per second while every request decodes (0.5.1: 467), four
-  at 472 (346) and two at 352 (226). Each request is slower than one alone, at
-  70 tok/s with eight, and a one-slot server has the longer default context, so
+  31.6 GiB of 31.9 at most. On 2026-12-27, eight 512-token replies after 68- to
+  73-token prompts decode at 642 tok/s in total, counting the tokens all
+  clients receive per second while every request decodes (0.6.0: 573), four
+  at 536 (472) and two at 392 (350). Each request is slower than one alone, at
+  82 tok/s with eight, and a one-slot server has the longer default context, so
   one user is better served by one slot.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
@@ -486,7 +488,7 @@ A file with the upstream name gets the managed id's default context.
 
 ### Pictures
 
-In builds after 0.6.0, Qwen4 reads pictures: PNG, JPEG, WebP or GIF files as `data:`
+Since 0.7.0, Qwen4 reads pictures: PNG, JPEG, WebP or GIF files as `data:`
 URLs in a message ([API](API.md#pictures)), those you add in the
 [browser chat](RUNNING_ZINC.md#browser-chat), and those an agent sends
 ([OpenCode](OPENCODE.md), [Pi](PI.md), [OpenClaw](OPENCLAW.md)).
@@ -642,7 +644,7 @@ path, so it prefills and decodes more slowly than the Q4_0 Inkling.
 
 ## Browser chat on HIP
 
-The stable 0.6.0 archive serves browser chat at `/` and `/chat`. Start with an
+The stable 0.7.0 archive serves browser chat at `/` and `/chat`. Start with an
 installed model. On the RX 9070 XT or R9700, start with Inkling 2 Mini when
 it appears in your supported model list.
 
@@ -655,7 +657,7 @@ server advertises them. Install weights with the model CLI first. Thinking and
 MTP controls follow the active model's capabilities, and so do sampling and the
 button that adds pictures.
 Use `--no-browser` over SSH and forward the server port to your computer.
-The [release record](/zinc/validation/release-candidate-0.6.0.json) includes the R9700 browser and API checks.
+The [release record](/zinc/validation/release-candidate-0.7.0.json) includes the R9700 browser and API checks.
 
 The [R9700 browser/API preview check](/zinc/validation/rocm-browser-chat-2026-11-17.json)
 records 64K F32 capacity, a 21,040-token synthetic retrieval and a fresh request
@@ -738,10 +740,10 @@ stable archive. Current performance is on the [ROCm benchmark dashboard](/zinc/b
 
 Up to 0.6.0, Qwen 3.5, 3.6 and 3.8 read such a prompt no faster than they write: every
 token was a pass of its own over the weights. A chat's first "Hello" waited for that,
-and so did a short next message. Later builds pass over the weights once for up to 16
+and so did a short next message. Since 0.7.0, ZINC passes over the weights once for up to 16
 tokens. On an R9700, for the prompt alone:
 
-| Prompt    | Qwen 3.8 27B, 0.6.0 | Later  | Qwen 3.5 9B, 0.6.0 | Later |
+| Prompt    | Qwen 3.8 27B, 0.6.0 | 0.7.0  | Qwen 3.5 9B, 0.6.0 | 0.7.0 |
 | --------- | ------------------- | ------ | ------------------ | ----- |
 | 2 tokens  | 60 to 62 ms         | 46 ms  | 19 to 22 ms        | 16 ms |
 | 5 tokens  | 135 to 154 ms       | 47 ms  | 42 to 55 ms        | 16 ms |

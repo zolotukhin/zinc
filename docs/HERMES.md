@@ -22,8 +22,8 @@ zinc serve --model-id qwen35-9b-q4k-m -c 65536 --parallel 1 --port 9090
 ```
 
 On a 32 GB R9700 with the HIP archive, ZINC's main model
-[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) defaults to 393,216 tokens (1,048,576
-in builds after 0.6.0) on one slot, which meets the Hermes floor without `-c`.
+[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) defaults to 1,048,576 tokens (393,216
+up to 0.6.0) on one slot, which meets the Hermes floor without `-c`.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
@@ -41,11 +41,11 @@ zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 4 --port 9090
 
 The four slots decode and draft together, each session at its own sampling
 settings. Each slot keeps its session's conversation between turns, so a
-turn prefills only what it adds. On the R9700, four 52K to 56K-token
-conversations took 35 s for their first turn together and 1.4 s for the
-next, then decoded at 57 tok/s each, against 110 for one alone. Sessions of
-more than 262,144 tokens together use system memory for the rest
-([serving](ROCM.md#qwen4-35b-a3b)).
+turn prefills only what it adds. On the R9700, four conversations of 46,000
+to 51,000 tokens are read one after the other in 21 s, and their next turns
+begin after 0.2 to 0.6 s. The four then decode at 131 tok/s each, against
+290 for one alone (temperature 0.7). Sessions of more than 262,144 tokens
+together use system memory for the rest ([serving](ROCM.md#qwen4-35b-a3b)).
 
 ## Install Hermes and connect the project
 

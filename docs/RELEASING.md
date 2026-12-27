@@ -68,7 +68,9 @@ the program refuse an older one, on which 0.5.1 only printed a warning.
 
 **0.7.0 keeps 0.6.0's scope.** The Intel host was unreachable again when it was
 cut, so its Vulkan archive is qualified on `vulkan-rdna4` and no Intel hardware
-checked it. 0.7.0 changes no Vulkan inference code. Its model rows are those of
+checked it. 0.7.0 changes no Vulkan inference code. [Linux 0.7.0 is published](https://github.com/zolotukhin/zinc/releases/tag/v0.7.0),
+and its [validation report](/zinc/validation/release-candidate-0.7.0.json)
+identifies the certified archive bytes and hardware checks. The model rows are those of
 0.6.0: Qwen 3.8 27B at 4,096 tokens on both profiles, plus Gemma 4 26B-A4B and
 Gemma 4 31B at 4,096 tokens on `vulkan-rdna4`. Qwen4 35B-A3B at up to 1,048,576
 tokens and Muse Glimmer 1.5, both with pictures, are validated on `main` and are not

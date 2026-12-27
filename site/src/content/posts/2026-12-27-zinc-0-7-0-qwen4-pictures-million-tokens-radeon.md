@@ -1,8 +1,7 @@
 ---
 title: 'ZINC 0.7.0: Qwen4 35B-A3B reads pictures and starts with a million tokens, also on a 16 GB RX 9070 XT'
 seoTitle: 'ZINC 0.7.0 | Qwen4 35B-A3B with pictures and 1M tokens'
-date: '2026-12-28' # TODO(release): publication date; rename the file to match
-draft: true # TODO(release): remove this line to publish
+date: '2026-12-27'
 tags:
   - zinc
   - releases
@@ -69,10 +68,10 @@ The decoders for the four file formats are written in Zig, like the rest of ZINC
 
 In 0.6.0 you had to ask for Qwen4's whole window, with `-c 1048576` on a 32 GB card. Now it is the default there and on 16 GB cards ([#370](https://github.com/zolotukhin/zinc/pull/370), [#387](https://github.com/zolotukhin/zinc/pull/387)). A short chat pays nothing for it, because a conversation takes memory as it grows.
 
-| Card              | Prompt           | Time to read it            | Reply after it              |
-| ----------------- | ---------------- | -------------------------- | --------------------------- |
-| R9700, 32 GB      | 1,015,125 tokens | [TODO(release): seconds] s | [TODO(release): rate] tok/s |
-| RX 9070 XT, 16 GB | 1,044,958 tokens | 212 s                      | 126 tok/s                   |
+| Card              | Prompt           | Time to read it | Reply after it |
+| ----------------- | ---------------- | --------------- | -------------- |
+| R9700, 32 GB      | 1,015,125 tokens | 128 s           | 260 tok/s      |
+| RX 9070 XT, 16 GB | 1,044,958 tokens | 212 s           | 126 tok/s      |
 
 All three codes planted in each prompt came back. The whole window takes up to 8.4 GiB of system memory. With less available, the server starts with a shorter context and says so in its log.
 
@@ -100,14 +99,16 @@ Four changes make the difference:
 
 ## Qwen4 on the 16 GB RX 9070 XT
 
-The card cannot hold all of Qwen4. Its 10,240 routed experts sit in system memory, and the card keeps those it needs most. In 0.6.0 we advised one request at a time there, because several pushed each other's experts off the card. That has changed:
+The card cannot hold all of Qwen4. Its 10,240 routed experts sit in system memory, and the card keeps those it needs most. In 0.6.0 we advised one request at a time there, because several pushed each other's experts off the card. That has changed. The same mix of tasks as above, all requests together:
 
-| Requests at once | 0.6.0                       | 0.7.0                       |
-| ---------------- | --------------------------- | --------------------------- |
-| 1                | [TODO(release): 060-16GB-1] | [TODO(release): 070-16GB-1] |
-| 2                | [TODO(release): 060-16GB-2] | [TODO(release): 070-16GB-2] |
-| 4                | [TODO(release): 060-16GB-4] | [TODO(release): 070-16GB-4] |
-| 8                | [TODO(release): 060-16GB-8] | [TODO(release): 070-16GB-8] |
+| Requests at once | 0.7.0 |
+| ---------------- | ----- |
+| 1                | 331   |
+| 2                | 346   |
+| 4                | 375   |
+| 8                | 351   |
+
+Before these changes, `main` reached 223 tok/s with two requests at once and 189 with four:
 
 - **Better choices.** An expert that many texts use now stays longer than one that a single token needed. That saves 8% of the copies with one text and up to a third with eight ([#392](https://github.com/zolotukhin/zinc/pull/392)).
 - **More room.** Conversations take the card's memory only as they grow, and what they do not use holds experts: about 6,700 instead of 6,200 ([#388](https://github.com/zolotukhin/zinc/pull/388), [#393](https://github.com/zolotukhin/zinc/pull/393)).
@@ -144,30 +145,35 @@ Glimmer now keeps attention's keys and values in 8 bits instead of 16 ([#384](ht
 - **Agents use the long context** ([#398](https://github.com/zolotukhin/zinc/pull/398)). The setup helper for OpenCode no longer cuts what an agent reads when the context is 65,536 tokens or longer. In a test project with five planted bugs, Qwen4 read 190,000 tokens and fixed all five in 145 seconds. With the old settings it had fixed one when its 24 steps were used up.
 - **Clients see what was reused.** `usage` says how many tokens of the prompt were still in the cache: `cached_tokens` in `prompt_tokens_details`, OpenAI's field for it ([#375](https://github.com/zolotukhin/zinc/pull/375)).
 - **A crash on the GPU no longer looks like a slow reply.** After a memory fault, requests fail at once and `/health` answers 503. Before, they hung ([#395](https://github.com/zolotukhin/zinc/pull/395)).
+- **`zinc model use` judges by the card.** It used to measure the free memory once and keep that value. If another model was loaded at that moment, or the card was replaced later, it refused models that fit ([#404](https://github.com/zolotukhin/zinc/pull/404)).
 - **The native Intel backend builds from source again** ([#383](https://github.com/zolotukhin/zinc/pull/383)). On an Arc Pro B70 it decodes 10 to 20% faster than the Vulkan build with four Qwen models. With three of them it reads prompts at less than half of Vulkan's speed, so the release's archives still use Vulkan on Intel.
 
 ## All four models on both cards
 
 One greedy request at a time, with prompts of 53 to 448 tokens, replies of 96 to 256, and each model's default context. Decode in tokens per second, without and with drafting:
 
-| Model                | R9700                | RX 9070 XT           |
-| -------------------- | -------------------- | -------------------- |
-| Qwen4 35B-A3B        | [TODO(release): row] | [TODO(release): row] |
-| Muse Glimmer 1.5 30B | [TODO(release): row] | [TODO(release): row] |
-| Inkling 2 Mini       | [TODO(release): row] | [TODO(release): row] |
-| Qwen 3.8 27B         | [TODO(release): row] | [TODO(release): row] |
+| Model                | R9700             | RX 9070 XT        |
+| -------------------- | ----------------- | ----------------- |
+| Qwen4 35B-A3B        | 156–157 / 257–360 | 135–144 / 229–276 |
+| Muse Glimmer 1.5 30B | 45 / 110–172      | 45 / 120–156      |
+| Inkling 2 Mini       | 87–90 / 91–103    | 84–86             |
+| Qwen 3.8 27B         | 32–33 / 64–77     | 32                |
 
-Medians of nine requests with ROCm 10.2.0 and ZINC [TODO(release): commit]. Every row is on the [dashboard](/zinc/benchmarks/).
+Medians of nine requests with ROCm 10.2.0. The R9700's rows are from the code of 0.7.0, apart from the last fixes ([#400](https://github.com/zolotukhin/zinc/pull/400), [#401](https://github.com/zolotukhin/zinc/pull/401), [#404](https://github.com/zolotukhin/zinc/pull/404)), which do not affect them. The RX 9070 XT's are from slightly older builds: `cdac0404` for Qwen4 and `356caa03` for the others, where Glimmer still had 262,144 tokens of context. Every row is on the [dashboard](/zinc/benchmarks/).
 
 ## When a reply can differ
 
-Qwen4 wrote the same text as 0.6.0 in every request of the comparisons above, greedy and sampled. Where it copies a long passage, a near-tie between two words can still fall the other way, because 0.7.0 checks such copies with the kernels that also write the reply ([#386](https://github.com/zolotukhin/zinc/pull/386)). Inkling 2 Mini gave the same replies in our six tests, too. The other two models can differ:
+Qwen4 wrote the same text as 0.6.0 in every request of the comparisons above, greedy and sampled. Two cases can differ, both where it copies a long passage. A near-tie between two words can fall the other way, because 0.7.0 checks such copies with the kernels that also write the reply ([#386](https://github.com/zolotukhin/zinc/pull/386)). And when such a copy broke off after its first one to three tokens, with more than 2,051 tokens of context, 0.6.0 went on from a slightly wrong state. 0.7.0 corrects that ([#400](https://github.com/zolotukhin/zinc/pull/400)). Inkling 2 Mini gave the same replies in our six tests, too. The other two models can differ:
 
 - **Muse Glimmer 1.5** rounds keys, values and queries to 8 bits, so a reply can take another word where two are nearly as likely. We compared both versions with Meta's full-precision model over nine texts and 9,207 positions, three times each. The mean divergence was 0.0336 with 8 bits and 0.0338 with 16, which is no measurable difference.
 - **Qwen 3.5, 3.6 and 3.8** can word a reply differently after a prompt of fewer than 32 tokens when drafting is off or the server has several slots. With one slot and drafting on, as by default, nothing changes.
 
 ## What passed before publication
 
-[TODO(release): from the candidate's report: archives, ROCm and Vulkan rows, tokenizer, HTTP, repeated loads, kernel cases, and that no Intel hardware checked the Vulkan archive]
+The exact archives passed qualification on the R9700: the ROCm archive on ROCm 10.2.0, and the Vulkan archive on the same card's RADV driver (Mesa 25.0.7). On ROCm, Qwen 3.8 27B matched the reference on 48 of 48 greedy tokens at a 4,096-token context. On Vulkan, so did that model, Gemma 4 26B-A4B and Gemma 4 31B. Both archives also passed tokenizer agreement, HTTP and cleanup checks and repeated model loads, and the ROCm archive passed 305 kernel reference cases. Qwen4, Muse Glimmer 1.5, Inkling 2 Mini, pictures, several requests at once and the long contexts are validated on `main`, with the measurements above, and are not release-qualification rows.
+
+No Intel hardware checked the Vulkan archive. This release changes no Vulkan inference code, and 0.4.0 is the latest release qualified on the Intel Arc Pro B70. One fault is known on Intel cards, and earlier versions have it too, 0.4.0 included: Qwen 3.6 and 3.8 27B read prompts of 16 tokens or more inaccurately. `ZINC_BATCHED_PREFILL=0` avoids that, but reads a prompt one token at a time.
+
+After publishing, the workflow checked the release assets against the approved candidate and clean-installed them. [Release validation](https://github.com/zolotukhin/zinc/releases/download/v0.7.0/validation.json) · [Publication checks](https://github.com/zolotukhin/zinc/actions/runs/52185693861)
 
 The full list of changes is in the [release notes](https://github.com/zolotukhin/zinc/releases/tag/v0.7.0).

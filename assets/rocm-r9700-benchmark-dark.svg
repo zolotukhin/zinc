@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="738" viewBox="0 0 1080 738" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="718" viewBox="0 0 1080 718" role="img" aria-labelledby="title desc">
 <title id="title">ZINC speed · AMD Radeon AI PRO R9700 · HIP / ROCm</title>
-<desc id="desc">Quick-chat medians in tokens per second; higher is faster. Each phase uses one absolute scale across all models and both drafting modes. Qwen4 35B-A3B MoE: drafting off 2099.8 prompt processing, 156.3 token generation; Block drafting 2056.6 prompt processing, 248.3 token generation. ZINC 0dc174a12097 · Dec 26, 2026. Inkling 2 Mini: drafting off 1062.5 prompt processing, 87.0 token generation; DSpark drafting 1052.4 prompt processing, 90.7 token generation. ZINC 1bc3e9779b41 · Dec 26, 2026. Muse Glimmer 1.5 30B: drafting off 3960.7 prompt processing, 45.3 token generation; Block drafting 3912.4 prompt processing, 118.8 token generation. ZINC 0dc174a12097 · Dec 26, 2026. Qwen 3.8 27B Dense: drafting off 635.0 prompt processing, 32.6 token generation; MTP drafting 681.7 prompt processing, 63.7 token generation. ZINC 0dc174a12097 · Dec 26, 2026.</desc>
-<rect x="0.5" y="0.5" width="1079" height="737" rx="16" fill="#0d1117" stroke="#30363d"/>
+<desc id="desc">Quick-chat medians in tokens per second; higher is faster. Each phase uses one absolute scale across all models and both drafting modes. Qwen4 35B-A3B MoE: drafting off 2149.1 prompt processing, 156.6 token generation; Block drafting 2147.5 prompt processing, 257.1 token generation. ZINC adc4dcf16c70 · Dec 27, 2026. Inkling 2 Mini: drafting off 1061.9 prompt processing, 87.0 token generation; DSpark drafting 1056.1 prompt processing, 90.5 token generation. ZINC adc4dcf16c70 · Dec 27, 2026. Muse Glimmer 1.5 30B: drafting off 3952.0 prompt processing, 45.3 token generation; Block drafting 3916.2 prompt processing, 110.3 token generation. ZINC adc4dcf16c70 · Dec 27, 2026. Qwen 3.8 27B Dense: drafting off 680.3 prompt processing, 32.6 token generation; MTP drafting 732.6 prompt processing, 63.7 token generation. ZINC adc4dcf16c70 · Dec 27, 2026.</desc>
+<rect x="0.5" y="0.5" width="1079" height="717" rx="16" fill="#0d1117" stroke="#30363d"/>
 <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" fill="#f0f6fc" style="font-variant-numeric:tabular-nums">
 <text x="32" y="35" font-size="11" fill="#ffa657" font-weight="700" letter-spacing="1.6">ZINC  /  BENCHMARKS</text>
 <text x="32" y="82" font-size="36" fill="#f0f6fc" font-weight="700" letter-spacing="-0.8">Tokens per second</text>
@@ -20,83 +20,81 @@
 <path d="M32 210H1048" stroke="#30363d"/>
 <rect x="12" y="211" width="1056" height="94" rx="8" fill="#151b23"/>
 <text x="32" y="253" font-size="18" fill="#f0f6fc" font-weight="600">Qwen4 35B-A3B MoE</text>
-<text x="32" y="276" font-size="12.5" fill="#9da7b3" >Q4_K_M · 69 → 96 tokens · [1]</text>
+<text x="32" y="276" font-size="12.5" fill="#9da7b3" >Q4_K_M · 69 → 96 tokens</text>
 <text x="328" y="250.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="386" y="240.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="240.5" width="112.39" height="10" rx="3" fill="#ffa657"/>
-<text x="662" y="251.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">2099.8</text>
+<rect x="386" y="240.5" width="115.29" height="10" rx="3" fill="#ffa657"/>
+<text x="662" y="251.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">2149.1</text>
 <text x="328" y="275.5" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
 <rect x="386" y="265.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="265.5" width="110.08" height="10" rx="3" fill="#c4651a"/>
-<text x="662" y="276.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">2056.6</text>
+<rect x="386" y="265.5" width="115.2" height="10" rx="3" fill="#c4651a"/>
+<text x="662" y="276.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">2147.5</text>
 <text x="714" y="250.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="772" y="240.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="240.5" width="133.47" height="10" rx="3" fill="#ffa657"/>
-<text x="1048" y="251.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">156.3</text>
+<rect x="772" y="240.5" width="129.13" height="10" rx="3" fill="#ffa657"/>
+<text x="1048" y="251.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">156.6</text>
 <text x="714" y="275.5" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
 <rect x="772" y="265.5" width="212" height="10" rx="3" fill="#252e3b"/>
 <rect x="772" y="265.5" width="212" height="10" rx="3" fill="#c4651a"/>
-<text x="1048" y="276.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">248.3</text>
+<text x="1048" y="276.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">257.1</text>
 <text x="32" y="349" font-size="18" fill="#f0f6fc" font-weight="600">Inkling 2 Mini</text>
-<text x="32" y="372" font-size="12.5" fill="#9da7b3" >Q4_0 · 53 → 96 tokens · [2]</text>
+<text x="32" y="372" font-size="12.5" fill="#9da7b3" >Q4_0 · 53 → 96 tokens</text>
 <text x="328" y="346.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="386" y="336.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="336.5" width="56.87" height="10" rx="3" fill="#ffa657"/>
-<text x="662" y="347.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1062.5</text>
+<rect x="386" y="336.5" width="56.96" height="10" rx="3" fill="#ffa657"/>
+<text x="662" y="347.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1061.9</text>
 <text x="328" y="371.5" font-size="12" fill="#9da7b3" font-weight="600">DSpark</text>
 <rect x="386" y="361.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="361.5" width="56.33" height="10" rx="3" fill="#c4651a"/>
-<text x="662" y="372.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1052.4</text>
+<rect x="386" y="361.5" width="56.66" height="10" rx="3" fill="#c4651a"/>
+<text x="662" y="372.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">1056.1</text>
 <text x="714" y="346.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="772" y="336.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="336.5" width="74.34" height="10" rx="3" fill="#ffa657"/>
+<rect x="772" y="336.5" width="71.73" height="10" rx="3" fill="#ffa657"/>
 <text x="1048" y="347.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">87.0</text>
 <text x="714" y="371.5" font-size="12" fill="#9da7b3" font-weight="600">DSpark</text>
 <rect x="772" y="361.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="361.5" width="77.46" height="10" rx="3" fill="#c4651a"/>
-<text x="1048" y="372.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">90.7</text>
+<rect x="772" y="361.5" width="74.65" height="10" rx="3" fill="#c4651a"/>
+<text x="1048" y="372.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">90.5</text>
 <rect x="12" y="403" width="1056" height="94" rx="8" fill="#151b23"/>
 <text x="32" y="445" font-size="18" fill="#f0f6fc" font-weight="600">Muse Glimmer 1.5 30B</text>
-<text x="32" y="468" font-size="12.5" fill="#9da7b3" >Q4_K · 189 → 96 tokens · [1]</text>
+<text x="32" y="468" font-size="12.5" fill="#9da7b3" >Q4_K · 189 → 96 tokens</text>
 <text x="328" y="442.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="386" y="432.5" width="212" height="10" rx="3" fill="#252e3b"/>
 <rect x="386" y="432.5" width="212" height="10" rx="3" fill="#ffa657"/>
-<text x="662" y="443.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">3960.7</text>
+<text x="662" y="443.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">3952.0</text>
 <text x="328" y="467.5" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
 <rect x="386" y="457.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="457.5" width="209.42" height="10" rx="3" fill="#c4651a"/>
-<text x="662" y="468.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">3912.4</text>
+<rect x="386" y="457.5" width="210.08" height="10" rx="3" fill="#c4651a"/>
+<text x="662" y="468.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">3916.2</text>
 <text x="714" y="442.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="772" y="432.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="432.5" width="38.66" height="10" rx="3" fill="#ffa657"/>
+<rect x="772" y="432.5" width="37.39" height="10" rx="3" fill="#ffa657"/>
 <text x="1048" y="443.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">45.3</text>
 <text x="714" y="467.5" font-size="12" fill="#9da7b3" font-weight="600">Block</text>
 <rect x="772" y="457.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="457.5" width="101.42" height="10" rx="3" fill="#c4651a"/>
-<text x="1048" y="468.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">118.8</text>
+<rect x="772" y="457.5" width="90.97" height="10" rx="3" fill="#c4651a"/>
+<text x="1048" y="468.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">110.3</text>
 <text x="32" y="541" font-size="18" fill="#f0f6fc" font-weight="600">Qwen 3.8 27B Dense</text>
-<text x="32" y="564" font-size="12.5" fill="#9da7b3" >Q4_K_M · 58 → 96 tokens · [1]</text>
+<text x="32" y="564" font-size="12.5" fill="#9da7b3" >Q4_K_M · 58 → 96 tokens</text>
 <text x="328" y="538.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="386" y="528.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="528.5" width="33.99" height="10" rx="3" fill="#ffa657"/>
-<text x="662" y="539.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">635.0</text>
+<rect x="386" y="528.5" width="36.49" height="10" rx="3" fill="#ffa657"/>
+<text x="662" y="539.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">680.3</text>
 <text x="328" y="563.5" font-size="12" fill="#9da7b3" font-weight="600">MTP</text>
 <rect x="386" y="553.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="386" y="553.5" width="36.49" height="10" rx="3" fill="#c4651a"/>
-<text x="662" y="564.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">681.7</text>
+<rect x="386" y="553.5" width="39.3" height="10" rx="3" fill="#c4651a"/>
+<text x="662" y="564.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">732.6</text>
 <text x="714" y="538.5" font-size="12" fill="#9da7b3" font-weight="600">Off</text>
 <rect x="772" y="528.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="528.5" width="27.84" height="10" rx="3" fill="#ffa657"/>
+<rect x="772" y="528.5" width="26.87" height="10" rx="3" fill="#ffa657"/>
 <text x="1048" y="539.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">32.6</text>
 <text x="714" y="563.5" font-size="12" fill="#9da7b3" font-weight="600">MTP</text>
 <rect x="772" y="553.5" width="212" height="10" rx="3" fill="#252e3b"/>
-<rect x="772" y="553.5" width="54.38" height="10" rx="3" fill="#c4651a"/>
+<rect x="772" y="553.5" width="52.5" height="10" rx="3" fill="#c4651a"/>
 <text x="1048" y="564.5" font-size="16" fill="#f0f6fc" text-anchor="end" font-weight="600">63.7</text>
 <path d="M32 594H1048" stroke="#30363d"/>
 <text x="32" y="624" font-size="13" fill="#f0f6fc" font-weight="600">Medians of 9 requests after warmup · Each column uses one absolute scale.</text>
-<text x="32" y="646" font-size="12" fill="#9da7b3" >Mixed measurement dates and builds:</text>
-<text x="32" y="666" font-size="12" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">[1] ZINC 0dc174a12097 · Dec 26, 2026</text>
-<text x="546" y="666" font-size="12" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">[2] ZINC 1bc3e9779b41 · Dec 26, 2026</text>
-<text x="32" y="698" font-size="14" fill="#f0f6fc" font-weight="600">All GPUs, workloads, settings &amp; raw samples →</text>
-<text x="32" y="720" font-size="14" fill="#ffa657" >zolotukhin.ai/zinc/benchmarks</text>
+<text x="32" y="646" font-size="12" fill="#9da7b3" font-family="ui-monospace, SFMono-Regular, Consolas, monospace">ZINC adc4dcf16c70 · Dec 27, 2026</text>
+<text x="32" y="678" font-size="14" fill="#f0f6fc" font-weight="600">All GPUs, workloads, settings &amp; raw samples →</text>
+<text x="32" y="700" font-size="14" fill="#ffa657" >zolotukhin.ai/zinc/benchmarks</text>
 </g></svg>

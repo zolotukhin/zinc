@@ -21,7 +21,7 @@ Stop this server before starting another ZINC command on the same GPU or port.
 Since 0.2.0, the composer shows the active context limit and,
 after a completed reply, the server-reported tokens used and percentage.
 
-With a model that [reads pictures](API.md#pictures), in builds after 0.6.0 Qwen4
+With a model that [reads pictures](API.md#pictures), since 0.7.0 Qwen4
 35B-A3B and Muse Glimmer 1.5 on ROCm, the composer has a button to add some. You can
 also paste them or drop them on the page. The page keeps a chat's pictures in the browser and
 deletes them with **Clear chat**. Formats that the server does not read, such as
@@ -38,7 +38,7 @@ window. Over SSH, use `--no-browser` and forward port 9090.
 ## Qwen4 35B-A3B on AMD RDNA4
 
 Qwen4 35B-A3B is the main model for HIP on a 32 GB card such as the Radeon AI
-PRO R9700. It runs on the 0.6.0 ROCm archive and on source builds with
+PRO R9700. It runs on the 0.7.0 ROCm archive and on source builds with
 `-Dbackend=rocm`. [Install ZINC](GETTING_STARTED.md#install-zinc).
 
 ```bash

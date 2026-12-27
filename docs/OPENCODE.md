@@ -17,8 +17,8 @@ Use Qwen3.5 9B as a smaller starting point. Check
 [recorded client results](#tested-scope) before choosing a larger model.
 
 On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
-[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead, with its 393,216-token default
-context (1,048,576 in builds after 0.6.0). Pass `--model qwen4-35b-a3b-q4k-m --context auto`
+[Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead, with its 1,048,576-token default
+context (393,216 up to 0.6.0). Pass `--model qwen4-35b-a3b-q4k-m --context auto`
 to the setup command below and leave `--output` and `--steps` out: the preset then uses
 the [long context](#context-and-tools).
 
@@ -53,8 +53,8 @@ setup. Numeric `--context <tokens>` allows offline setup when you already know
 the server's capacity.
 
 OpenCode sends pictures only to a model that its configuration says
-[reads them](API.md#pictures). `--context auto` finds that out from servers built after
-0.6.0; with a numeric context or an older server, add `--pictures`.
+[reads them](API.md#pictures). `--context auto` finds that out from servers of
+0.7.0 and newer; with a numeric context or an older server, add `--pictures`.
 
 Setup writes `opencode.zinc.json` and, for a context under 65,536 tokens, a
 versioned context hook in `.zinc/`.

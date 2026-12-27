@@ -9,7 +9,7 @@ The subsequent [single-slot consistency follow-up](ROCM_SINGLE_SLOT_CORRECTNESS.
 fixes the MoE HTTP mismatch and a request-reuse issue found by stronger checks.
 The original report below retains its failed MoE row and exact package identity.
 
-Builds after 0.6.0 read [prompts of less than 32 tokens](ROCM.md#prompts-of-less-than-32-tokens)
+Since 0.7.0, ZINC reads [prompts of less than 32 tokens](ROCM.md#prompts-of-less-than-32-tokens)
 in one batch again, whether or not MTP is prepared, with products that give the bits of
 a matvec per token. The per-token prefill below remains where a build or a model
 has no such kernels, and with `ZINC_SHORT_PROMPTS=0`.

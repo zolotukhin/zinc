@@ -6,6 +6,14 @@ Both engines must offload the model to that GPU. There is no CPU-only inference
 baseline. CPU unit tests and numerical shader references remain correctness
 checks, separate from performance comparisons.
 
+**Known fault, found on 2026-12-27:** the Vulkan build reads prompts of 16 tokens or more
+inaccurately with Qwen 3.6 27B and Qwen 3.8 27B on Intel cards. After a prompt of 48
+tokens the log-probabilities of the reply were off by 0.23 nats on average on an Arc Pro
+B70 with Qwen 3.8 and by 0.32 with Qwen 3.6. With `ZINC_BATCHED_PREFILL=0`, which reads a
+prompt one token at a time, Qwen 3.8 came to 0.018; Qwen 3.6 was not measured with it.
+The code is the same in 0.4.0, 0.6.0 and 0.7.0. The release checks below did not
+catch it, and the prompt speeds of these two models on this page were measured with it.
+
 The [Gemma-prefill CI archive replay](/zinc/validation/intel-gemma-prefill-package-support-2026-11-10.json)
 passes all seven ZINC model support gates and 808 numerical GPU cases. Separate
 controls pass the generic opt-out and each missing Intel shader. All 217
