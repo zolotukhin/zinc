@@ -932,7 +932,7 @@ static void dispatch_launch(CudaCmd* cmd, CudaPipe* pipe,
     if (cmd->stream == cmd->ctx->stream && direct_turn(cmd->ctx) &&
         direct_launch(cmd->ctx, pipe, grid, block, device_ptrs, n_bufs, push_data, push_size, shared_bytes, !unordered))
         return;
-    if (cmd->ctx->dq && cmd->ctx->dq->reading) { // HIP's stream does not wait for a fill
+    if (cmd->ctx->dq && (cmd->ctx->dq->arriving || cmd->ctx->dq->reading)) { // HIP's stream does not wait for a fill
         set_err(pipe->name, "a launch that reads a fill has to take the direct queue");
         cmd->ctx->execution_failed = 1;
         return;
