@@ -6034,6 +6034,8 @@ pub const ForwardCuda = struct {
         const pool = self.slotPool() orelse return true;
         const need = pool.hostNeed(slot, rows, beside) orelse return false;
         if (need <= pool.hostBytes()) return true;
+        // Saturating: slotHostRoom is the greatest number where the system does
+        // not say what is available.
         return need <= slotHostRoom() +| pool.hostBytes() +| if (self.prompts) |*store| store.held else 0;
     }
 

@@ -985,6 +985,7 @@ pub const ServeEngine = struct {
             var rows: [slot_pipeline.max_rows]slot_pipeline.RowState = undefined;
             e.mutex.lock();
             defer e.mutex.unlock();
+            const due = self.promptDue();
             for (slots, live, rows[0..slots.len]) |slot, alive, *row| {
                 // A row whose request ended has released its slot.
                 const req = if (e.sched.slots[slot]) |*r| r else return false;
@@ -999,7 +1000,7 @@ pub const ServeEngine = struct {
                 };
             }
             const arrival = e.sched.pending.items.len != 0 and e.sched.hasFreeSlot();
-            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or self.promptDue());
+            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or due);
         }
 
         /// Whether a prompt waits whose turn has come, and not for memory. The
@@ -1417,7 +1418,8 @@ pub const ServeEngine = struct {
         const chan = self.registry.get(req.id);
         const pictures = if (chan) |c| c.pictures.len > 0 else false;
         if (running.len == 0 or self.fwd.fits(slot, rows, pictures, running)) return .now;
-        // A cancelled one only leaves.
+        // A cancelled one only leaves, and so does one whose channel is gone,
+        // as in requestCancelled.
         if (if (chan) |c| c.cancelled else true) return .now;
         var older: usize = 0;
         while (older < running.len and self.olderRequest(running[older], slot)) older += 1;
