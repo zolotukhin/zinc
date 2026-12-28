@@ -43,14 +43,15 @@ PRO R9700. It runs on the 0.7.0 ROCm archive and on source builds with
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
-zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
+zinc chat --model-id qwen4-35b-a3b-q4k-m
 ```
 
-The managed id defaults to a 1,048,576-token context (393,216 up to 0.6.0) and one request slot, and
+The managed id defaults to a 1,048,576-token context (393,216 up to 0.6.0), and
 drafts with the block drafter that the pull installs beside it. Greedy output is
-the same with and without drafting. With `--parallel 2` to `8` it drafts for all
-requests that decode (up to 0.6.0 for at most six). For an API-only server, use
-`zinc serve` with the same arguments. Memory, context and MTP controls are in the
+the same with and without drafting. After 0.7.0 it answers up to eight requests at
+once, each in a slot with that context. Up to 0.7.0 that takes `--parallel 8 -c 1048576`.
+It drafts for all requests that decode (up to 0.6.0 for at most six). For an API-only
+server, use `zinc serve` with the same arguments. Memory, context and MTP controls are in the
 [HIP guide](ROCM.md#qwen4-35b-a3b).
 
 ## Inkling 2 Mini on AMD RDNA4

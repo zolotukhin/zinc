@@ -258,8 +258,8 @@ pub const Config = struct {
     context_length: ?u32 = null,
     /// Max concurrent requests.
     max_parallel: u32 = 4,
-    /// Whether `max_parallel` came from `--parallel`. Qwen4 serves several
-    /// request slots only when asked (nativeServePlan).
+    /// Whether `max_parallel` came from `--parallel`. Some models take other
+    /// request slots than `max_parallel` when it did not (placedServePlan).
     max_parallel_explicit: bool = false,
     /// CLI prompt text.
     prompt: ?[]const u8 = null,
@@ -1972,7 +1972,7 @@ fn runCuda(config: Config, allocator: std.mem.Allocator) !void {
     // One prompt takes one request slot, whatever --parallel says.
     if (config.model_id) |id| suggestCompanions(id, &model);
     if (config.context_length == null) {
-        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device), device.totalMemory(), host_memory.available());
+        max_ctx = fitLoadedQwen4Context(model.config, max_ctx, host_io.getenv("ZINC_KV_CACHE"), freeBesideQwen4(&model, &device, 1), device.totalMemory(), host_memory.available());
         const layout = if (model.config.architecture == .inkling2_loop) try inkling_model.Layout.read(&model.gguf_file) else null;
         max_ctx = fitLoadedContext(model.config, layout, model.placement.host_embeddings, 1, max_ctx, default_ctx, host_io.getenv("ZINC_KV_CACHE"), device.loadedCard());
     }
@@ -2363,10 +2363,12 @@ const AcceleratorResources = struct {
                 },
             };
         };
-        // Qwen4's default is fitted here, its weights being resident; `-c`
-        // and request slots, which share a fixed budget, are taken as asked.
-        if (config.context_length == null and plan.kv == null) {
-            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device), device.totalMemory(), host_memory.available());
+        // Qwen4's defaults are fitted here, its weights being resident; `-c`
+        // and `--parallel` are taken as asked.
+        if (qwen4SlotDefaults(config, plan)) {
+            plan = fitLoadedQwen4Slots(config, plan, model.config, kv_cache, .{ freeBesideQwen4(model, device, 1), freeBesideQwen4(model, device, plan.slots) }, device.totalMemory(), host_memory.available());
+        } else if (config.context_length == null and plan.kv == null) {
+            plan.context = fitLoadedQwen4Context(model.config, plan.context, kv_cache, freeBesideQwen4(model, device, 1), device.totalMemory(), host_memory.available());
             plan.context = fitLoadedContext(model.config, inspection.inkling, model.placement.host_embeddings, plan.slots, plan.context, max_ctx, kv_cache, device.loadedCard());
         }
         const slot_ctx = plan.context;
@@ -2413,7 +2415,7 @@ const AcceleratorResources = struct {
         if (host_io.getenv("ZINC_SCHED_EOS")) |v| eos = std.fmt.parseInt(u32, std.mem.trim(u8, v, " \n\r\t"), 10) catch eos;
         const eot = if (self.debug_ids) null else if (tool_format_mod.forTokenizer(tokenizer).native_gemma) tokenizer.token_to_id.get("<|tool_response>") else if (tokenizer.detectTemplateKind() == .atem) tokenizer.eot_id else null;
         const nslots = plan.slots;
-        if (self.fwd.? == .glimmer) {
+        if (self.fwd.? == .glimmer or (qwen4SlotDefaults(config, plan) and !config.max_parallel_explicit)) {
             log.info("{d} request slot{s} of {d} tokens; pass --parallel or -c to choose", .{ nslots, if (nslots == 1) "" else "s", slot_ctx });
         } else if (model.config.architecture == .qwen4 and nslots == 1 and !config.max_parallel_explicit)
             log.info("Qwen4 serves one request slot; pass --parallel 2 to {d} to decode requests together", .{kv_storage_mod.qwen4_max_slots})
@@ -2716,9 +2718,9 @@ test "a managed model without its block drafter gets a hint where one can draft"
 }
 
 /// The device memory left for the state of a loaded Qwen4: its expert cache and
-/// its block drafter still take theirs.
-fn freeBesideQwen4(model: *const loader_cuda_mod.Model, device: *const cuda_device_mod.CudaDevice) u64 {
-    const drafter: u64 = if (model.drafter_path != null) native_memory_estimate.qwen4DrafterBytes(1) else 0;
+/// its block drafter, for `slots` request slots, still take theirs.
+fn freeBesideQwen4(model: *const loader_cuda_mod.Model, device: *const cuda_device_mod.CudaDevice, slots: u32) u64 {
+    const drafter: u64 = if (model.drafter_path != null) native_memory_estimate.qwen4DrafterBytes(slots) else 0;
     return device.freeMemory() -| model.placement.expert_cache_bytes -| drafter;
 }
 
@@ -2739,6 +2741,34 @@ fn fitLoadedQwen4Context(cfg: @import("model/config.zig").ModelConfig, ceiling: 
     };
     if (context != ceiling) log.info("{d} context tokens fit the {d} MiB free beside the weights and the {d} MiB of system memory available ({d} by default); pass -c to choose", .{ context, free_mib, (host_available orelse 0) / (1024 * 1024), ceiling });
     return context;
+}
+
+/// Whether `plan` has request slots of Qwen4 that share their memory
+/// (placedServePlan) and whose number or context is a default. Only Qwen4's
+/// slot plans carry a KV format.
+fn qwen4SlotDefaults(config: Config, plan: ServePlan) bool {
+    const kv = plan.kv orelse return false;
+    return plan.slots > 1 and qwen4SlotsShare(kv) and !(config.max_parallel_explicit and config.context_length != null);
+}
+
+/// The defaults of Qwen4's request slots once its weights are resident. Each has
+/// the context that one slot would get. Without `--parallel` there are as many
+/// as `plan` has where they fit (native_memory_estimate.qwen4SlotsFit), else
+/// that one. With it there are as many as asked, and their context is not
+/// lowered below `qwen4_shared_slot_context`. `free_bytes` is the device memory
+/// left beside one slot's drafter and beside theirs; for the other arguments
+/// see fitLoadedQwen4Context.
+fn fitLoadedQwen4Slots(config: Config, plan: ServePlan, cfg: @import("model/config.zig").ModelConfig, kv_cache: ?[]const u8, free_bytes: [2]u64, device_bytes: u64, host_available: ?u64) ServePlan {
+    if (config.max_parallel_explicit) {
+        const fit = (native_memory_estimate.fitDefaultQwen4Context(cfg, plan.context, kv_cache, free_bytes[0], device_bytes, host_available) catch plan.context) orelse 0;
+        const context = @max(fit, @min(plan.context, kv_storage_mod.qwen4_shared_slot_context));
+        if (context != plan.context) log.info("{d} context tokens a request slot for the {d} MiB of system memory available ({d} by default); pass -c to choose", .{ context, (host_available orelse 0) / (1024 * 1024), plan.context });
+        return .{ .slots = plan.slots, .context = context, .kv = plan.kv };
+    }
+    const context = config.context_length orelse fitLoadedQwen4Context(cfg, plan.context, kv_cache, free_bytes[0], device_bytes, host_available);
+    if (context > kv_storage_mod.f32_max_context and (native_memory_estimate.qwen4SlotsFit(cfg, context, plan.slots, free_bytes[1], host_available) catch false))
+        return .{ .slots = plan.slots, .context = context, .kv = plan.kv };
+    return .{ .slots = 1, .context = context };
 }
 
 /// The default context of a model whose weights leave little of the card, once
@@ -2903,17 +2933,16 @@ const ServePlanError = error{ TooManyQwen4Slots, Qwen4SlotContextTooLarge, Inval
 /// `context` is what one slot gets: `-c`, else the model's default.
 /// `kv_cache` is ZINC_KV_CACHE.
 ///
-/// Qwen4 serves one slot (its 1,048,576-token default, the Q8 cache past
-/// 131,072 tokens, drafting and the prompt cache) unless `--parallel N` asks
-/// for 2 to 8. Its N slots then take the Q8 cache and share
-/// `qwen4_q8_slot_budget` positions, or with ZINC_KV_CACHE=f32 the F32 cache
-/// and `qwen4_f32_slot_budget`: each slot gets the budget over N rounded down
-/// to 4,096, or an explicit `-c` that fits in it. They decode together in one
-/// pass, without drafting or the prompt cache, bit for bit as each would alone
-/// at the same context and format; ZINC_QWEN4_SLOTS=serial decodes them one
-/// after another instead, the reference for that check.
+/// Qwen4 serves one slot unless `--parallel N` asks for 2 to 8. Its N slots
+/// then take the Q8 cache and share `qwen4_q8_slot_budget` positions, or with
+/// ZINC_KV_CACHE=f32 the F32 cache and `qwen4_f32_slot_budget`: each slot gets
+/// the budget over N rounded down to 4,096, or an explicit `-c` that fits in
+/// it. They decode together in one pass, bit for bit as each would alone at the
+/// same context and format; ZINC_QWEN4_SLOTS=serial decodes them one after
+/// another instead, the reference for that check.
 ///
-/// placedServePlan has the exception: slots that share their memory.
+/// placedServePlan has the exception: slots that share their memory, which are
+/// the default on ROCm.
 fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, reduced_memory: bool, context: u32, kv_cache: ?[]const u8) ServePlanError!ServePlan {
     if (cfg.architecture == .qwen4 and !reduced_memory and config.max_parallel_explicit and config.max_parallel > 1)
         return qwen4SlotPlan(config.max_parallel, config.context_length, try qwen4SlotKv(kv_cache));
@@ -2928,13 +2957,23 @@ fn nativeServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig,
 }
 
 /// nativeServePlan for a model whose weights are placed as `placement`. Where
-/// Qwen4's request slots share one K/V memory (qwen4SlotsShare), each takes a
-/// whole context, `-c` or `qwen4_shared_slot_context`: a conversation uses the
-/// device memory the others leave, then system memory.
+/// Qwen4's request slots share one K/V memory (qwen4SlotsShare), each has a
+/// whole context, `-c` or the default: a conversation uses the device memory
+/// the others leave, then system memory.
+///
+/// Without `--parallel` there are `qwen4_max_slots` of them where the card holds
+/// the whole model and one slot would keep its context in Q8 as well: they
+/// answer one request as fast as one slot does, and take the next one while it
+/// runs. A shorter context stays with one slot and the F32 cache, and a card
+/// whose experts take turns with one slot, since more states would push experts
+/// off it. fitLoadedQwen4Slots has the last word.
 fn placedServePlan(config: Config, cfg: @import("model/config.zig").ModelConfig, placement: native_memory_estimate.RocmWeightPlacement, context: u32, kv_cache: ?[]const u8) ServePlanError!ServePlan {
-    if (cfg.architecture == .qwen4 and !placement.host_embeddings and config.max_parallel_explicit and config.max_parallel > 1 and
-        qwen4SlotsShare(try qwen4SlotKv(kv_cache)))
-        return qwen4SharedSlotPlan(config.max_parallel, config.context_length, cfg.context_length);
+    if (cfg.architecture == .qwen4 and !placement.host_embeddings and qwen4SlotsShare(try qwen4SlotKv(kv_cache))) {
+        if (config.max_parallel_explicit) {
+            if (config.max_parallel > 1) return qwen4SharedSlotPlan(config.max_parallel, config.context_length, context, cfg.context_length);
+        } else if (context > kv_storage_mod.f32_max_context and context <= cfg.context_length and placement.host_expert_start == null and placement.expert_cache_bytes == 0)
+            return .{ .slots = kv_storage_mod.qwen4_max_slots, .context = context, .kv = .q8 };
+    }
     return nativeServePlan(config, cfg, placement.host_embeddings, context, kv_cache);
 }
 
@@ -3112,9 +3151,10 @@ fn qwen4SlotsShare(kv: kv_storage_mod.Format) bool {
     return gpu.is_rocm and kv == .q8;
 }
 
-fn qwen4SharedSlotPlan(n: u32, context: ?u32, trained: u32) ServePlanError!ServePlan {
+/// `context` is `-c`, `default` what one slot would get without it.
+fn qwen4SharedSlotPlan(n: u32, context: ?u32, default: u32, trained: u32) ServePlanError!ServePlan {
     if (n > kv_storage_mod.qwen4_max_slots) return error.TooManyQwen4Slots;
-    const per_slot = context orelse @min(trained, kv_storage_mod.qwen4_shared_slot_context);
+    const per_slot = context orelse @min(trained, @max(default, kv_storage_mod.qwen4_shared_slot_context));
     if (per_slot > trained) return error.Qwen4SlotContextTooLarge;
     return .{ .slots = n, .context = per_slot, .kv = .q8 };
 }
@@ -3180,22 +3220,81 @@ test "Qwen4's slots on ROCm share their memory, and each takes a whole context" 
     var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
     cfg.architecture = .qwen4;
     cfg.context_length = 1048576;
-    for (2..9) |n| try std.testing.expectEqual(ServePlan{ .slots = @intCast(n), .context = 262144, .kv = .q8 }, try qwen4SharedSlotPlan(@intCast(n), null, cfg.context_length));
-    try std.testing.expectEqual(ServePlan{ .slots = 8, .context = 1048576, .kv = .q8 }, try qwen4SharedSlotPlan(8, 1048576, cfg.context_length));
-    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 8192, .kv = .q8 }, try qwen4SharedSlotPlan(2, 8192, cfg.context_length));
-    try std.testing.expectError(error.Qwen4SlotContextTooLarge, qwen4SharedSlotPlan(2, 1048577, cfg.context_length));
-    try std.testing.expectError(error.TooManyQwen4Slots, qwen4SharedSlotPlan(9, null, cfg.context_length));
+    for (2..9) |n| try std.testing.expectEqual(ServePlan{ .slots = @intCast(n), .context = 1048576, .kv = .q8 }, try qwen4SharedSlotPlan(@intCast(n), null, 1048576, cfg.context_length));
+    try std.testing.expectEqual(ServePlan{ .slots = 8, .context = 1048576, .kv = .q8 }, try qwen4SharedSlotPlan(8, 1048576, 1048576, cfg.context_length));
+    try std.testing.expectEqual(ServePlan{ .slots = 2, .context = 8192, .kv = .q8 }, try qwen4SharedSlotPlan(2, 8192, 8192, cfg.context_length));
+    try std.testing.expectError(error.Qwen4SlotContextTooLarge, qwen4SharedSlotPlan(2, 1048577, 1048577, cfg.context_length));
+    try std.testing.expectError(error.TooManyQwen4Slots, qwen4SharedSlotPlan(9, null, 1048576, cfg.context_length));
+    // A file without a default of its own, and a model trained on less.
+    try std.testing.expectEqual(@as(u32, 262144), (try qwen4SharedSlotPlan(4, null, 2048, cfg.context_length)).context);
+    try std.testing.expectEqual(@as(u32, 131072), (try qwen4SharedSlotPlan(4, null, 1048576, 131072)).context);
 
     // The F32 cache and the other backends split their budgets as before. A
     // card that holds only part of the experts shares like a larger one.
     const eight: Config = .{ .max_parallel = 8, .max_parallel_explicit = true };
     const split = try nativeServePlan(eight, cfg, false, 393216, null);
     try std.testing.expectEqual(@as(u32, 32768), split.context);
-    try std.testing.expectEqual(if (gpu.is_rocm) ServePlan{ .slots = 8, .context = 262144, .kv = .q8 } else split, try placedServePlan(eight, cfg, .{}, 393216, null));
+    try std.testing.expectEqual(if (gpu.is_rocm) ServePlan{ .slots = 8, .context = 393216, .kv = .q8 } else split, try placedServePlan(eight, cfg, .{}, 393216, null));
     try std.testing.expectEqual(try placedServePlan(eight, cfg, .{}, 393216, null), try placedServePlan(eight, cfg, .{ .expert_cache_bytes = 1 << 30 }, 393216, null));
     try std.testing.expectEqual(try nativeServePlan(eight, cfg, false, 393216, "f32"), try placedServePlan(eight, cfg, .{}, 393216, "f32"));
-    // One slot is what it was.
-    try std.testing.expectEqual(try nativeServePlan(.{}, cfg, false, 393216, null), try placedServePlan(.{}, cfg, .{}, 393216, null));
+}
+
+test "Qwen4 serves eight slots on ROCm without --parallel, or one where they do not fit" {
+    var cfg = std.mem.zeroes(@import("model/config.zig").ModelConfig);
+    cfg.architecture = .qwen4;
+    cfg.context_length = 1048576;
+    const one = ServePlan{ .slots = 1, .context = 1048576 };
+    const eight = ServePlan{ .slots = 8, .context = 1048576, .kv = .q8 };
+    try std.testing.expectEqual(if (gpu.is_rocm) eight else one, try placedServePlan(.{}, cfg, .{}, 1048576, null));
+    try std.testing.expectEqual(gpu.is_rocm, qwen4SlotDefaults(.{}, try placedServePlan(.{}, cfg, .{}, 1048576, null)));
+    // `-c` is each slot's context, as long as it takes the Q8 cache.
+    try std.testing.expectEqual(@as(u32, if (gpu.is_rocm) 8 else 1), (try placedServePlan(.{ .context_length = 131073 }, cfg, .{}, 131073, null)).slots);
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 131072 }, try placedServePlan(.{ .context_length = 131072 }, cfg, .{}, 131072, null));
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 2000000 }, try placedServePlan(.{ .context_length = 2000000 }, cfg, .{}, 2000000, null));
+    // One slot if asked, with the F32 cache, and on a card that holds only a
+    // part of the model.
+    const asked: Config = .{ .max_parallel = 1, .max_parallel_explicit = true };
+    try std.testing.expectEqual(one, try placedServePlan(asked, cfg, .{}, 1048576, null));
+    try std.testing.expect(!qwen4SlotDefaults(asked, one));
+    try std.testing.expectEqual(one, try placedServePlan(.{}, cfg, .{}, 1048576, "f32"));
+    try std.testing.expectEqual(one, try placedServePlan(.{}, cfg, .{ .expert_cache_bytes = 1 << 30 }, 1048576, null));
+    try std.testing.expectEqual(one, try placedServePlan(.{}, cfg, .{ .host_expert_start = 20 }, 1048576, null));
+    try std.testing.expectEqual(one, try placedServePlan(.{}, cfg, .{ .host_embeddings = true }, 1048576, null));
+    // The context of asked-for slots is a default too, unless `-c` gives it.
+    var four: Config = .{ .max_parallel = 4, .max_parallel_explicit = true };
+    try std.testing.expectEqual(gpu.is_rocm, qwen4SlotDefaults(four, try placedServePlan(four, cfg, .{}, 1048576, null)));
+    four.context_length = 65536; // as much as four slots get where they do not share
+    try std.testing.expect(!qwen4SlotDefaults(four, try placedServePlan(four, cfg, .{}, 65536, null)));
+    if (comptime !gpu.is_rocm) return;
+
+    // Qwen4 35B-A3B's K/V: ten attention layers and the MTP block's.
+    cfg = native_memory_estimate.testHybrid(.b9, 1);
+    cfg.architecture = .qwen4;
+    cfg.n_layers = 40;
+    cfg.n_kv_heads = 2;
+    cfg.context_length = 1048576;
+    const gib: u64 = 1024 * 1024 * 1024;
+    const card = 32 * gib;
+    try std.testing.expectEqual(eight, fitLoadedQwen4Slots(.{}, eight, cfg, null, .{ 11 * gib, 11 * gib }, card, 60 * gib));
+    // Less system memory shortens every slot's context, as it does one slot's.
+    const shorter = fitLoadedQwen4Slots(.{}, eight, cfg, null, .{ 11 * gib, 11 * gib }, card, 10 * gib);
+    try std.testing.expectEqual(@as(u32, 8), shorter.slots);
+    try std.testing.expect(shorter.context > 393216 and shorter.context < 1048576);
+    // With none to spare, and beside another program on the card, one slot has
+    // the longer context.
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 393216 }, fitLoadedQwen4Slots(.{}, eight, cfg, null, .{ 11 * gib, 11 * gib }, card, 5 * gib));
+    try std.testing.expectEqual(@as(u32, 1), fitLoadedQwen4Slots(.{}, eight, cfg, null, .{ 6 * gib, 6 * gib }, card, 60 * gib).slots);
+    // As many slots as asked for, with the context that the system memory holds,
+    // but no less than up to 0.7.0.
+    four.context_length = null;
+    const plan = ServePlan{ .slots = 4, .context = 1048576, .kv = .q8 };
+    try std.testing.expectEqual(plan, fitLoadedQwen4Slots(four, plan, cfg, null, .{ 11 * gib, 11 * gib }, card, 60 * gib));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = shorter.context, .kv = .q8 }, fitLoadedQwen4Slots(four, plan, cfg, null, .{ 11 * gib, 11 * gib }, card, 10 * gib));
+    try std.testing.expectEqual(ServePlan{ .slots = 4, .context = 262144, .kv = .q8 }, fitLoadedQwen4Slots(four, plan, cfg, null, .{ 4 * gib, 4 * gib }, card, 2 * gib));
+    // An asked-for context stays what it is.
+    const long: Config = .{ .context_length = 262144 };
+    try std.testing.expectEqual(ServePlan{ .slots = 8, .context = 262144, .kv = .q8 }, fitLoadedQwen4Slots(long, .{ .slots = 8, .context = 262144, .kv = .q8 }, cfg, null, .{ 11 * gib, 11 * gib }, card, 60 * gib));
+    try std.testing.expectEqual(ServePlan{ .slots = 1, .context = 262144 }, fitLoadedQwen4Slots(long, .{ .slots = 8, .context = 262144, .kv = .q8 }, cfg, null, .{ 6 * gib, 6 * gib }, card, 60 * gib));
 }
 
 /// Gemma 4 31B's GGUF dimensions, sliding-window layout included, for the
@@ -5397,8 +5496,17 @@ fn runCudaCheck(config: Config, check_target: ResolvedCheckTarget, allocator: st
         // And the slots a server would.
         if (!config.max_parallel_explicit and plan.kv == null)
             plan.slots = fitSlotCount(cfg, inspection.weights_bytes, inspection.placement.host_embeddings, plan.context, plan.slots, kv_cache, device.totalMemory());
-        const drafter_bytes: u64 = if (companions.drafter and cfg.architecture == .qwen4) native_memory_estimate.qwen4DrafterBytes(plan.slots) else 0;
-        const weights_bytes = inspection.weights_bytes + companions.nextn_bytes + drafter_bytes;
+        const drafts_blocks = companions.drafter and cfg.architecture == .qwen4;
+        const resident = inspection.weights_bytes + companions.nextn_bytes;
+        if (qwen4SlotDefaults(config, plan)) {
+            var beside: [2]u64 = @splat(free -| resident);
+            if (drafts_blocks) for (&beside, [2]u32{ 1, plan.slots }) |*bytes, slots| {
+                bytes.* -|= native_memory_estimate.qwen4DrafterBytes(slots);
+            };
+            plan = fitLoadedQwen4Slots(config, plan, cfg, kv_cache, beside, device.totalMemory(), host_memory.available());
+        }
+        const drafter_bytes: u64 = if (drafts_blocks) native_memory_estimate.qwen4DrafterBytes(plan.slots) else 0;
+        const weights_bytes = resident + drafter_bytes;
         const beside_weights = free -| weights_bytes;
         if (config.context_length == null and plan.slots == 1)
             plan.context = fitLoadedQwen4Context(cfg, plan.context, kv_cache, beside_weights, device.totalMemory(), host_memory.available());

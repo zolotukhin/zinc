@@ -702,6 +702,11 @@ pub fn qwen4DrafterBytes(slots: u32) u64 {
     return (187 + 21 * @as(u64, slots)) * 1024 * 1024;
 }
 
+/// What each request slot after the first adds to both, without its part of a
+/// drafter: its recurrent state, that state's rings and its prompt checkpoint.
+/// Eight slots took 1,178 MiB more than one, 147 of them their drafter's.
+pub const qwen4_slot_bytes: u64 = 148 * 1024 * 1024;
+
 /// Device memory `fitQwen4Context` leaves beyond the measured need. Smaller
 /// than fit_headroom_bytes: the need is measured after everything a request
 /// requires is allocated, and only the optional F16 weight cache comes later.
@@ -1156,6 +1161,21 @@ test "context fitting tries the ceiling, then 4,096-token steps, and skips unmod
     try std.testing.expectError(error.InvalidKvCacheFormat, fitContext(nine, 1000, 262144, 1, false, "q4", true, r9700_bytes));
 }
 
+/// Whether a Qwen4 server has the memory for `slots` request slots of `context`
+/// tokens each, whose conversations share the device memory of
+/// `qwen4_split_device_tokens` (compute/slot_pool.zig): that and their states in
+/// `free_bytes`, the device memory left once the weights are resident, and in
+/// `host_available`, the system's (null: unknown), the rest of one conversation
+/// that takes its whole context.
+pub fn qwen4SlotsFit(config: ModelConfig, context: u32, slots: u32, free_bytes: u64, host_available: ?u64) !bool {
+    const token = try qwen4KvTokenBytes(config);
+    const device = token * qwen4_split_device_tokens +| qwen4_qsa_token_bytes * context +| qwen4_runtime_bytes +|
+        qwen4_slot_bytes * (slots - 1) +| qwen4_fit_headroom_bytes;
+    if (device > free_bytes) return false;
+    const outside = token * (context -| qwen4_split_device_tokens);
+    return outside == 0 or outside +| qwen4_split_host_reserve_bytes +| qwen4_default_host_margin_bytes <= host_available orelse return false;
+}
+
 test "Qwen4's request slots count the memory they share once" {
     var q4 = testHybrid(.b9, 1);
     q4.architecture = .qwen4;
@@ -1241,6 +1261,32 @@ test "Qwen4's default context grows past the card by the system memory available
     try std.testing.expectEqual(@as(?u32, 176128), try fitDefaultQwen4Context(q4, 1048576, "f32", managed, 32 * gib, 60 * gib));
     try std.testing.expectEqual(@as(?u32, 393216), try fitDefaultQwen4Context(q4, 393216, null, managed, 32 * gib, 60 * gib));
     try std.testing.expectEqual(@as(?u32, null), try fitDefaultQwen4Context(q4, 1048576, null, 3 * gib, 32 * gib, 60 * gib));
+}
+
+test "Qwen4's eight slots need little more than one, and the system memory of one conversation" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    var q4 = testHybrid(.b9, 1);
+    q4.architecture = .qwen4;
+    q4.n_layers = 40;
+    q4.n_kv_heads = 2;
+    // An idle R9700, beside the managed weights and beside the fine-tunes.
+    const managed = r9700_bytes - gib / 4 - 21_366_575_616 - 915_168_256;
+    const fine_tune = r9700_bytes - gib / 4 - 23_653_322_240;
+    for ([_]u64{ managed, fine_tune }) |free| {
+        try std.testing.expect(try qwen4SlotsFit(q4, 1048576, 8, free, 15 * gib));
+        // Whoever has less system memory gets the context that it holds.
+        const context = (try fitDefaultQwen4Context(q4, 1048576, null, free, 32 * gib, 10 * gib)).?;
+        try std.testing.expect(try qwen4SlotsFit(q4, context, 8, free, 10 * gib));
+        try std.testing.expect(!try qwen4SlotsFit(q4, 1048576, 8, free, 10 * gib));
+    }
+    // One slot keeps 393,216 tokens on the card where the system has no memory
+    // to spare. Shared, that card memory is for 262,144.
+    try std.testing.expect(!try qwen4SlotsFit(q4, 393216, 8, managed, 6 * gib));
+    try std.testing.expect(!try qwen4SlotsFit(q4, 393216, 8, managed, null));
+    try std.testing.expect(try qwen4SlotsFit(q4, 262144, 8, managed, null));
+    // Beside a desktop that holds 4 GiB of the card one slot still fits.
+    try std.testing.expect(!try qwen4SlotsFit(q4, 262144, 8, managed - 4 * gib, 60 * gib));
+    try std.testing.expect(try fitQwen4Context(q4, 262144, null, managed - 4 * gib, 32 * gib) != null);
 }
 
 test "a Qwen4 context past the card keeps its first 262,144 tokens' K/V there and the rest in system memory" {

@@ -758,10 +758,11 @@ the longer window costs shorter prompts nothing to speak of, and a reply behind
 
 With `--parallel 2` to `8` each slot used to get a fixed part of 262,144 tokens,
 32,768 of them with eight slots, however long or short the conversations were. Now
-each slot has addresses for a whole context, 262,144 tokens unless `-c` says
-otherwise, and gets memory for it in steps of 16,384 tokens (260 MiB) as its
+each slot has addresses for a whole context (the default one, up to 0.7.0 262,144
+tokens, or what `-c` says) and gets memory for it in steps of 16,384 tokens (260 MiB) as its
 conversation grows. All slots together have GPU memory for 262,144 tokens, as
-before. When a conversation needs a step and none is free, in this order:
+before. A server without `--parallel` works like this too after 0.7.0, on a card that
+holds the whole model: eight slots, each with addresses for the default context. When a conversation needs a step and none is free, in this order:
 
 1. Steps that no conversation uses any more move over from another slot.
 2. A conversation that waits for its next turn gives up K/V rows, the longest
@@ -770,7 +771,8 @@ before. When a conversation needs a step and none is free, in this order:
 4. The conversation keeps its own later rows in system memory.
 
 Attention reads the rows in system memory as described above: a prompt's chunks
-copy the blocks they need to the card first (up to 32,768 of them, 144 MiB), and
+copy the blocks they need to the card first (up to 65,535 of them, 288 MiB, and
+32,768 on a 16 GB card, as on all of them up to 0.7.0), and
 decode reads them over the bus. The index keys stay on the card, a quarter of a
 step, because every token reads all of them. When a waiting conversation goes on,
 its rows come back if there is room or if others only wait. The server always

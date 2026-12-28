@@ -106,10 +106,11 @@ largest that does.
 Past 131,072 tokens Gemma 4 keeps its global layers' K/V in Q8 where F32 would
 not fit the card, the 31B on a 32 GB card
 ([Gemma 4 and Muse long context](ROCM_GEMMA_LONG_CONTEXT.md)).
-Inkling and Gemma 4 26B-A4B use one slot. So does Qwen4 unless `--parallel`
-asks for 2 to 8 ([serving](#qwen4-35b-a3b)), and Qwen 3.5-3.8 and Gemma 4 31B
-past 131,072 tokens, or at its default, unless it asks for more; those slots
-keep F32 K/V at the context that fits beside each other. Since 0.6.0,
+Inkling and Gemma 4 26B-A4B use one slot. After 0.7.0, Qwen4 serves eight on a
+32 GB card and one on a 16 GB card, unless `--parallel` says otherwise
+([serving](#qwen4-35b-a3b)); up to 0.7.0 it is one everywhere. Qwen 3.5-3.8 and
+Gemma 4 31B use one past 131,072 tokens, or at its default, unless `--parallel`
+asks for more; those slots keep F32 K/V at the context that fits beside each other. Since 0.6.0,
 Muse Glimmer 1.5 has [an engine of its own](ROCM_GLIMMER.md). Since 0.7.0 that
 has four slots of 524,288 tokens, which
 [share the memory](ROCM_GLIMMER.md#several-requests) of a 16 GB card, and
@@ -177,8 +178,9 @@ runs, so replies are the same wherever the experts sit.
   MTP block reached 293, 289, 252 and 193 in an earlier build, over six other replies
   each. Which of the two drafts does not change a reply. `ZINC_DFLASH=off` goes back
   to the MTP block.
-- **Requests.** `--parallel 2` to `8` decode requests together, each with up to
-  262,144 tokens, or what `-c` says, [as on a larger card](#qwen4-35b-a3b). The
+- **Requests.** `--parallel 2` to `8` decode requests together, each with the
+  default context (up to 0.7.0 with 262,144 tokens) or what `-c` says,
+  [as on a larger card](#qwen4-35b-a3b). The
   conversations share GPU memory for 262,144 tokens and take it from the cached
   experts as they grow. Requests also evict each other's experts, so more of them
   gain less than on a larger card: the mix above decodes at 331 tok/s one request at
@@ -281,7 +283,7 @@ predate it.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
-zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
+zinc chat --model-id qwen4-35b-a3b-q4k-m
 ```
 
 The upstream Q4_K_M is published as three split parts. `zinc model pull`
@@ -303,8 +305,9 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   it grows, 8.4 GiB for the whole window, and gives back when a shorter one
   follows
   ([Past what the card holds](ROCM_NATIVE_CONTEXT.md#past-what-the-card-holds)).
-  On the R9700, 26.7 GiB is held after loading, run-time scratch included, and
-  the F16 weight cache for prompt processing brings that to 30.3 GiB. A
+  On the R9700, 26.7 GiB is held after loading with one request slot and 27.9 with
+  eight, run-time scratch included, and the F16 weight cache for prompt processing
+  brings that to 30.3 GiB and more. A
   392,959-token prompt prefills in 41.8 s, one of 1,015,125 tokens in 128.3 s, and
   codes planted at 10%, 50% and 90% of the longer one were all recalled. A prompt
   that does not fit the window is refused with HTTP 400.
@@ -314,9 +317,9 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   393,216 tokens, all on the card. When a conversation grows past 262,144 tokens
   and less than 4 GiB would stay free, the request waits for others that run, and
   with none running gets HTTP 503 (in 0.7.0 it gets that at once).
-- **Another window.** `-c 393216` keeps the whole cache on the card: a reply behind
-  a 393,000-token prompt then decodes about 4% faster. `-c 524288` fits the R9700
-  that way too. An explicit `-c` is not lowered: the server does not start if the
+- **Another window.** `--parallel 1 -c 393216` keeps the whole cache on the card: a
+  reply behind a 393,000-token prompt then decodes about 4% faster. `-c 524288` fits
+  the R9700 that way too. An explicit `-c` is not lowered: the server does not start if the
   whole window would leave less than 4 GiB of system memory available.
   `-c 131072` or less keeps the F32 cache: at 131,072 a
   126,931-token prompt recalled a passphrase from its first pages, and a
@@ -400,11 +403,17 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   GGUF whose token table or head is not Q8_0, and in 0.6.0 on 16 GB cards.
   How it works is in the
   [decode notes](ROCM_QWEN4_DECODE_NOTES.md#the-block-drafter).
-- **Serving.** Qwen4 serves one request at a time unless `--parallel N`
-  asks for 2 to 8 slots. Each slot takes conversations of up to 262,144
-  tokens, or what `-c` says, up to 1,048,576. The slots share GPU memory for
-  262,144 tokens of Q8 cache, and what their conversations need past that
-  takes [system memory](ROCM_NATIVE_CONTEXT.md#request-slots-that-share-their-memory).
+- **Serving.** After 0.7.0 a server on a 32 GB card has eight request slots, and
+  each takes a conversation of up to the default context, 1,048,576 tokens. One
+  request alone is as fast as on a server with one slot, and the next ones need not
+  wait for it. The slots share GPU memory for 262,144 tokens of Q8 cache, and what
+  their conversations need past that takes
+  [system memory](ROCM_NATIVE_CONTEXT.md#request-slots-that-share-their-memory).
+  There is one slot on a 16 GB card, with `-c 131072` or less (it then has the F32
+  cache), and where other programs leave too little room on the card or in system
+  memory; the log says how many there are. `--parallel 1` to `8` chooses the number, and `-c` the context of each. Up to
+  0.7.0 a server has one slot without `--parallel`, and with it each takes 262,144
+  tokens unless `-c` says otherwise.
   In 0.5.1 each slot had a fixed part of the 262,144: 131,072 tokens at N = 2,
   65,536 at 4 and 32,768 at 8. `ZINC_KV_CACHE=f32` still splits its cache so,
   98,304 tokens in all: 49,152 at N = 2, 24,576 at 4 and 12,288 at 8. A `-c`
@@ -457,9 +466,8 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   31.6 GiB of 31.9 at most. On 2026-12-27, eight 512-token replies after 68- to
   73-token prompts decode at 642 tok/s in total, counting the tokens all
   clients receive per second while every request decodes (0.6.0: 573), four
-  at 536 (472) and two at 392 (350). Each request is slower than one alone, at
-  82 tok/s with eight, and a one-slot server has the longer default context, so
-  one user is better served by one slot.
+  at 536 (472) and two at 392 (350). Each of eight requests is slower than one
+  alone, at 82 tok/s.
   `ZINC_QWEN4_SLOTS=serial` decodes the slots one after another, the
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,

@@ -29,9 +29,10 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
     };
     // Only ROCm runs Qwen4 and Inkling natively; those, Gemma 4 and Muse
     // Glimmer get the catalog's ROCm default context (main.zig
-    // nativeDefaultContextFor) and one slot, unless given --parallel (main.zig
-    // nativeServePlan); all but Muse's are fitted to the card (fitDefaultContext
-    // before the load, fitLoadedQwen4Context after Qwen4's).
+    // nativeDefaultContextFor). It is one slot's unless --parallel is given
+    // (main.zig nativeServePlan), except Qwen4's eight and Glimmer's four; all
+    // but Muse's are fitted to the card (fitDefaultContext before the load,
+    // fitLoadedQwen4Slots after Qwen4's).
     // Vulkan sizes context to memory except Inkling's fixed default.
     const context_option = switch (backend) {
         .rocm =>
@@ -58,9 +59,10 @@ pub fn render(comptime backend: Backend, full: bool) []const u8 {
         \\                           Gemma MoE and Inkling use one slot; Qwen 3.5-3.8 and
         \\                           Gemma 4 31B use one past 131072 tokens unless given more,
         \\                           each then F32;
-        \\                           Qwen4 uses one unless given 2 to 8, each of 262144 tokens;
-        \\                           they share GPU memory for 262144, and what conversations
-        \\                           need past that takes system memory
+        \\                           Qwen4 uses 8 on a 32 GB card and one on a 16 GB card,
+        \\                           or with -c 131072 and below; 2 to 8, each with the
+        \\                           whole context, share GPU memory for 262144 tokens,
+        \\                           and what conversations need past that takes system memory
         \\                           (98304 split evenly with ZINC_KV_CACHE=f32)
         \\                           Muse Glimmer 1.5 uses 4, which draft together and share
         \\                           the memory of a 16 GB card
@@ -220,8 +222,9 @@ test "context and slot defaults match the models each backend runs" {
     try std.testing.expectEqual(@as(u32, 262144), @import("compute/kv_storage.zig").qwen4_shared_slot_context);
     try std.testing.expectEqual(@as(u32, 262144), @import("compute/kv_storage.zig").qwen4_q8_slot_budget);
     try std.testing.expectEqual(@as(u32, 98304), @import("compute/kv_storage.zig").qwen4_f32_slot_budget);
-    try std.testing.expect(contains(rocm, "Qwen4 uses one unless given 2 to 8, each of 262144 tokens;\n"));
-    try std.testing.expect(contains(rocm, "they share GPU memory for 262144, and what conversations\n"));
+    try std.testing.expect(contains(rocm, "Qwen4 uses 8 on a 32 GB card and one on a 16 GB card,\n"));
+    try std.testing.expect(contains(rocm, "or with -c 131072 and below; 2 to 8, each with the\n"));
+    try std.testing.expect(contains(rocm, "whole context, share GPU memory for 262144 tokens,\n"));
     try std.testing.expect(contains(rocm, "(98304 split evenly with ZINC_KV_CACHE=f32)\n"));
     try std.testing.expect(!contains(rocm, "0 also uses 2048"));
 

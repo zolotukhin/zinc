@@ -78,12 +78,13 @@ const hash = (value) => createHash('sha256').update(value).digest('hex');
 
 export const maxSlots = 8; // kv_storage.qwen4_max_slots
 const maxTokens = 2048; // of a reply
-const sharedContext = 262144; // kv_storage.qwen4_shared_slot_context
+const sharedContext = 262144; // what each Q8 slot gets here without --context
 const f32Budget = 98304; // kv_storage.qwen4_f32_slot_budget
 
 /**
- * Each slot's context when --parallel asks for `slots` (main.zig
- * placedServePlan): Q8 slots share their memory, F32 slots split it.
+ * Each slot's context without --context. Q8 slots share their memory, and any
+ * context would do; the servers get this one as -c. F32 slots split theirs
+ * (main.zig qwen4SlotPlan).
  */
 export function slotContext(slots, kv = 'q8') {
   return kv === 'q8' ? sharedContext : Math.floor(f32Budget / slots / 4096) * 4096;
@@ -535,7 +536,7 @@ export async function validate(opts) {
   const slotArgs = [
     '--parallel',
     String(opts.slots),
-    ...(opts.context ? ['-c', String(opts.context)] : []),
+    ...(opts.context || kv === 'q8' ? ['-c', String(context)] : []),
   ];
   const modes = [
     {

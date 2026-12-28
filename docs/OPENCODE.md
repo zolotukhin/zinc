@@ -24,7 +24,7 @@ the [long context](#context-and-tools).
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
-zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
+zinc serve --model-id qwen4-35b-a3b-q4k-m --port 9090
 ```
 
 ## Configure OpenCode

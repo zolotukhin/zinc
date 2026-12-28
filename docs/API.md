@@ -29,7 +29,7 @@ release, confirm with `zinc --help` and `GET /v1/capabilities`.
 | Chat responses    | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)                                                                                                             |
 | Raw responses     | JSON default; SSE optional      | JSON default; SSE optional (SSE default up to 0.2.0)                                                                                                             |
 | Chat sampling     | Supported                       | Qwen4 and Muse Glimmer 1.5 on HIP; other models greedy                                                                                                           |
-| Serving           | Serialized; requests queue      | Batched; Gemma MoE, Inkling and Qwen4 use one slot, Qwen 3.5-3.8 and Gemma 4 31B too past 131,072 tokens                                                         |
+| Serving           | Serialized; requests queue      | Batched; Gemma MoE and Inkling use one slot, Qwen 3.5-3.8 and Gemma 4 31B too past 131,072 tokens, and Qwen4 up to 0.7.0 (later eight on a 32 GB card)           |
 | Default context   | Auto-sized                      | 2,048 per slot; managed Qwen4 1,048,576, Muse Glimmer 1.5 524,288, Qwen 3.5-3.8, Inkling and Gemma 4 262,144 (Gemma 4 31B fitted on Q8: 253,952 on a 32 GB card) |
 | Models            | Catalog and hot switching       | Installed-model switching                                                                                                                                        |
 | Browser chat      | Included                        | HIP only                                                                                                                                                         |
@@ -593,9 +593,10 @@ itself justify showing it as active. A request that falls back to ordinary
 decoding reports `used: false` and a `fallback_reason`. No speedup is implied by
 support, activation, or draft acceptance alone.
 
-With several Qwen4 slots a request drafts only while at most one other request
-decodes, so its counters cover that part of the reply. One that never drafted
-reports `used: false` and `Decoded together with other requests, without drafts.`
+With several Qwen4 slots all requests draft since 0.7.0. With the MTP block instead
+of the block drafter, and up to 0.6.0, they draft while at most six decode, so the
+counters may cover a part of the reply. One that never drafted reports `used: false`
+and `Decoded together with other requests, without drafts.`
 
 ## POST /v1/completions
 
@@ -968,7 +969,7 @@ zinc [options]
   -p, --port <port>        Server port (default: 8080; `zinc chat` defaults to 9090)
   -d, --device <id>        Vulkan/Metal index; ROCm/CUDA use native visibility environment variables
   -c, --context <size>     Vulkan/Metal: auto; ROCm/CUDA: 2048 tokens per slot (managed Qwen4 1048576, Muse Glimmer 1.5 524288, Qwen 3.5-3.8, Inkling and Gemma 4 262144; the Gemma 4 31B takes 253952 with Q8 K/V on a 32 GB card)
-  --parallel <n>           Requests in flight / native request slots (default: 4; Gemma MoE and Inkling use 1; Qwen 3.5-3.8 and Gemma 4 31B use 1 past 131072 tokens unless given more; Qwen4 uses 1 unless given 2 to 8, with the Q8 cache; Muse Glimmer 1.5 uses 4, which share the memory of a 16 GB card)
+  --parallel <n>           Requests in flight / native request slots (default: 4; Gemma MoE and Inkling use 1; Qwen 3.5-3.8 and Gemma 4 31B use 1 past 131072 tokens unless given more; Qwen4 uses 8 on a 32 GB card and 1 on a 16 GB card, up to 0.7.0 1 everywhere; Muse Glimmer 1.5 uses 4, which share the memory of a 16 GB card)
   --kv-quant <bits>        Reserved compatibility option; no runtime effect
   --prompt <text>          Single prompt mode (CLI only; does not start the server)
   -n, --max-tokens <n>     CLI generation token cap (default: 256); ROCm/CUDA server: the limit of requests that set none (default: 256; a chat reply goes to its own end)

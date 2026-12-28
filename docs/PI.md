@@ -17,11 +17,11 @@ zinc serve --model-id qwen35-9b-q4k-m -c 16384 --parallel 1 --port 9090
 
 On a 32 GB R9700 with the HIP archive, you can serve ZINC's main model
 [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) instead. It defaults to 1,048,576 tokens
-(393,216 up to 0.6.0) on one slot, and the helper reads that from the server.
+(393,216 up to 0.6.0), and the helper reads that from the server.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
-zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
+zinc serve --model-id qwen4-35b-a3b-q4k-m --port 9090
 ```
 
 Choose the model and context for your GPU using the [hardware guide](HARDWARE_REQUIREMENTS.md).

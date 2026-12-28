@@ -99,10 +99,11 @@ test "a hybrid's Q8 cache takes the long-context kernels at any length on ROCm" 
 /// slots' one each.
 pub const qwen4_q8_slot_budget: u32 = 262144;
 
-/// The context of each request slot where they share that memory. `-c` takes
-/// it up to the model's trained length. What it costs before a conversation
-/// is that long is its share of the index's scratch: 24 MiB for 262,144
-/// positions, whatever the number of slots.
+/// The least context of each request slot without `-c` where they share that
+/// memory. Each gets the model's default, lowered to this where system memory
+/// is short (main.zig fitLoadedQwen4Slots). What a context costs before a
+/// conversation is that long is its share of the index's scratch: 24 MiB for
+/// 262,144 positions, whatever the number of slots.
 pub const qwen4_shared_slot_context: u32 = 262144;
 
 /// F32 cache positions Qwen4's request slots share with ZINC_KV_CACHE=f32:

@@ -2080,8 +2080,8 @@ fn slotsShareMemory(model: *const loader.Model, format: kv_storage.Format, n: u3
 }
 
 /// Device slots for the K/V blocks a prompt reads from system memory, where
-/// request slots share device memory: 144 MiB. Prompts read the blocks past
-/// them over the bus.
+/// request slots share device memory with the expert cache: 144 MiB, which hold
+/// experts otherwise. Prompts read the blocks past them over the bus.
 const slot_far_blocks: u32 = 32768;
 
 /// The slots' recurrent state while they decode in shared passes, for each
@@ -4354,7 +4354,8 @@ pub const ForwardCuda = struct {
                 self.pictures = .{ .allocator = allocator, .ctx = ctx, .path = model.vision_path, .block = @max(1, self.q4.?.layout.compress_ratio) };
             if (slots_share) {
                 // Any row of a slot may move to system memory.
-                try self.q4.?.stageFar(&init_guard, allocator, 0, slot_far_blocks, model.expert_pool != null);
+                const blocks = if (model.expert_pool != null) slot_far_blocks else qwen4_cuda.Qsa.max_far_slots;
+                try self.q4.?.stageFar(&init_guard, allocator, 0, blocks, model.expert_pool != null);
                 self.q4.?.farFrom(max_ctx);
             } else if (kv_device_tokens < max_ctx) try self.q4.?.stageFar(&init_guard, allocator, kv_device_tokens, qwen4_cuda.Qsa.max_far_slots, model.expert_pool != null);
             if (comptime is_rocm and !is_level_zero) if (model.expert_pool != null or kv_device_tokens < max_ctx) {
