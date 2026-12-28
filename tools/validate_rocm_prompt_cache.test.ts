@@ -4,7 +4,12 @@ import { answerMatches, parseArgs, validateResults } from './validate_rocm_promp
 function results(hits: number[]) {
   return hits.map((cached, i) => ({
     content_sha256: `response-${i}`,
-    usage: { prompt_tokens: 9000, completion_tokens: 8, total_tokens: 9008 },
+    usage: {
+      prompt_tokens: 9000,
+      completion_tokens: 8,
+      total_tokens: 9008,
+      prompt_tokens_details: { cached_tokens: cached },
+    },
     cached_prompt_tokens: cached,
   }));
 }
@@ -19,6 +24,9 @@ test('cache validator rejects changed responses, usage, and stale prefix reuse',
   const undercounted = structuredClone(cached);
   undercounted[1]!.usage.prompt_tokens -= 8192;
   expect(() => validateResults(control, undercounted)).toThrow('output or usage');
+  const unreported = structuredClone(cached);
+  unreported[1]!.usage.prompt_tokens_details.cached_tokens = 0;
+  expect(() => validateResults(control, unreported)).toThrow('counts other cached tokens');
   const stale = results([0, 8192, 8192, 8192, 0, 8192]);
   expect(() => validateResults(control, stale)).toThrow('invalidation');
   const forgotten = results([0, 8192, 0, 8192, 0, 0]);

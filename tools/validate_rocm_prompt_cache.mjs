@@ -55,6 +55,10 @@ export function parseArgs(argv) {
   return opts;
 }
 
+/** The tokens a reply counts. How many of them were cached differs, of course. */
+const counts = ({ prompt_tokens, completion_tokens, total_tokens }) =>
+  [prompt_tokens, completion_tokens, total_tokens].join();
+
 export function validateResults(control, cached) {
   if (control.length !== 6 || cached.length !== 6) throw new Error('Missing validation cases');
   // The short request takes the cache from the long one before it, whose prompt
@@ -63,9 +67,12 @@ export function validateResults(control, cached) {
   for (let i = 0; i < control.length; i++) {
     if (control[i].cached_prompt_tokens !== 0 || cached[i].cached_prompt_tokens !== expectedHits[i])
       throw new Error('Cache hit/invalidation accounting failed');
+    for (const { usage, cached_prompt_tokens } of [control[i], cached[i]])
+      if ((usage.prompt_tokens_details?.cached_tokens ?? 0) !== cached_prompt_tokens)
+        throw new Error('The API counts other cached tokens than the server');
     if (
       control[i].content_sha256 !== cached[i].content_sha256 ||
-      JSON.stringify(control[i].usage) !== JSON.stringify(cached[i].usage)
+      counts(control[i].usage) !== counts(cached[i].usage)
     )
       throw new Error('Greedy output or usage changed with caching');
   }

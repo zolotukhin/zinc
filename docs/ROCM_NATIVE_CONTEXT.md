@@ -775,8 +775,9 @@ decode reads them over the bus. The index keys stay on the card, a quarter of a
 step, because every token reads all of them. When a waiting conversation goes on,
 its rows come back if there is room or if others only wait. The server always
 leaves 4 GiB of the available system memory alone. Before it would go below, it
-gives up the conversation that has waited longest, whose next turn is then read
-anew, and with none left it answers a request that does not fit with a 503.
+forgets [conversations without a slot](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns),
+the longest unused first, and then those that wait in one. Their next turns are
+read anew. With none left it answers a request that does not fit with a 503.
 
 Moving the K/V of a step takes 10 to 20 ms. One server with `--parallel 4 -c 1048576` on the
 R9700, on 2026-12-26, whose conversations held 1,217,000 tokens in the end, with

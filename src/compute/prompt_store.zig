@@ -162,6 +162,13 @@ pub fn PromptStore(comptime Device: type) type {
             try self.insert(device, .{ .tokens = own, .state = kept, .rows = rows, .cache = cache, .shared = true, .used = 0 });
         }
 
+        /// Whether the budget can hold copies of all rows of a prompt of `n`
+        /// tokens and `state` beside them, with no other prompt.
+        pub fn fits(self: *const Self, n: usize, state: *const Device.State) bool {
+            const pieces = std.math.divCeil(usize, n, segment_rows) catch unreachable;
+            return pieces * self.segment_bytes + state.bytes() <= self.budget;
+        }
+
         /// Nothing that needs memory can cost `prompt` its place from now on. Its
         /// rows in the device cache are the caller's to keep. `bringBack` or only
         /// `release` come next.
@@ -596,6 +603,15 @@ test "a beginning resumed copies nothing until something else overwrites it" {
         if (p.shared) break p;
     } else return error.NothingShared;
     try std.testing.expectEqual(@as(usize, 20_480), shared.tokens.len);
+}
+
+test "a prompt that the budget cannot hold is known before it costs others their place" {
+    const piece = TestDevice.piece;
+    const state = TestDevice.State{ .hash = 0, .primed = true };
+    const store = PromptStore(TestDevice){ .allocator = std.testing.allocator, .budget = 3 * piece + state.bytes(), .segment_bytes = piece };
+    try std.testing.expect(store.fits(1, &state));
+    try std.testing.expect(store.fits(3 * segment_rows, &state));
+    try std.testing.expect(!store.fits(3 * segment_rows + 1, &state));
 }
 
 test "prompts set aside come back row for row, whatever the order and the memory" {

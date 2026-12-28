@@ -127,7 +127,7 @@ pub const SlotPool = struct {
             const more = p.atLeast(p.rows + 1);
             if (self.deviceBytes() + p.bytes(more) - p.bytes(p.rows) <= self.budget) {
                 if (p.hostBytes(more) - p.hostBytes(p.rows) <= host_free) return .{ .grow = more };
-                return try self.freeHost(slot);
+                return try self.freeOther(slot);
             }
             if (self.unused(slot, self.deviceBytes() + p.bytes(p.atLeast(rows)) - p.bytes(p.rows) - self.budget)) |act| return act;
             const giver = self.longestIdle(slot, .on_device) orelse self.longest(more) orelse giver: {
@@ -136,12 +136,19 @@ pub const SlotPool = struct {
                     continue;
                 }
                 // They do already, and its index keys have no room.
-                break :giver self.longest(0) orelse return try self.freeHost(slot);
+                break :giver self.longest(0) orelse return try self.freeOther(slot);
             };
             const span = self.lastStep(giver);
-            return if (self.moveBytes(span) <= host_free) .{ .spill = span } else try self.freeHost(slot);
+            return if (self.moveBytes(span) <= host_free) .{ .spill = span } else try self.freeOther(slot);
         }
         return null;
+    }
+
+    /// Whether it is index keys that leave `slot` no room for its next rows.
+    /// They stay on the device: more system memory would not help.
+    pub fn keysFill(self: *const SlotPool, slot: u32) bool {
+        const p = &self.slots[slot];
+        return self.longest(0) == null and self.deviceBytes() + p.bytes(p.atLeast(p.rows + 1)) - p.bytes(p.rows) > self.budget;
     }
 
     /// The next thing to do to bring the K/V rows of `slot` back to the
@@ -225,9 +232,10 @@ pub const SlotPool = struct {
         return best;
     }
 
-    /// Without system memory for another step, the conversation that has
-    /// waited longest is forgotten.
-    fn freeHost(self: *const SlotPool, slot: u32) error{KvCacheDoesNotFit}!Action {
+    /// Without memory for another step, the conversation that has waited longest
+    /// is forgotten: `next` finds none in the system, or none on the device for
+    /// index keys (keysFill).
+    fn freeOther(self: *const SlotPool, slot: u32) error{KvCacheDoesNotFit}!Action {
         return .{ .drop = self.longestIdle(slot, .all) orelse return error.KvCacheDoesNotFit };
     }
 };
@@ -374,6 +382,34 @@ test "without system memory the longest unused conversation is forgotten" {
     t.pool.enter(0);
     t.host_free = 0;
     try std.testing.expectError(error.KvCacheDoesNotFit, t.hold(0, 200000));
+    try std.testing.expect(!t.pool.keysFill(0));
+}
+
+test "a conversation whose index keys find no room is told from one without system memory" {
+    const context = 262144;
+    var bufs = testBufs(8, context);
+    var slots: [8]PagedRows = undefined;
+    var used: [8]u32 = undefined;
+    var live: [8]bool = undefined;
+    var left: [8]u64 = undefined;
+    // Room for the keys of six whole contexts, and system memory for all.
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 16384, &used, &live, &left) };
+    for (0..6) |slot| {
+        try t.hold(@intCast(slot), context);
+        t.pool.leave(@intCast(slot), context);
+    }
+    try std.testing.expectEqual(@as(u32, 0), t.dropped);
+    t.pool.enter(6);
+    used[6] = context;
+    while (try t.pool.next(6, context, t.host_free)) |action| {
+        if (action == .drop) try std.testing.expect(t.pool.keysFill(6));
+        t.act(6, action);
+    }
+    try std.testing.expect(t.dropped == 1 and used[0] == 0);
+    // With all of them running, none gives way.
+    for (1..6) |slot| t.pool.enter(@intCast(slot));
+    try std.testing.expectError(error.KvCacheDoesNotFit, t.hold(7, context));
+    try std.testing.expect(t.pool.keysFill(7));
 }
 
 test "eight conversations of a whole context have their index keys on the device" {

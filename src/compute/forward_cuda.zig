@@ -2580,10 +2580,13 @@ const PromptNeed = struct {
     }
 };
 
-/// The device cache and system memory behind `ForwardCuda.prompts`.
+/// The device caches and system memory behind `ForwardCuda.prompts`.
 const PromptDevice = struct {
     fwd: *ForwardCuda,
+    /// Each of Qwen4's request slots has a cache of its own.
+    slot: u32 = 0,
 
+    pub const caches = kv_storage.qwen4_max_slots;
     pub const State = PromptState;
     /// System memory that kernels read and write over the bus.
     pub const Memory = CudaBuffer;
@@ -2598,11 +2601,11 @@ const PromptDevice = struct {
     }
 
     pub fn saveRows(self: PromptDevice, to: *const CudaBuffer, first: u32, count: u32) !void {
-        try self.fwd.movePromptRows(to, first, count, true);
+        try self.fwd.movePromptRows(self.slot, to, first, count, true);
     }
 
     pub fn loadRows(self: PromptDevice, from: *const CudaBuffer, first: u32, count: u32) !void {
-        try self.fwd.movePromptRows(from, first, count, false);
+        try self.fwd.movePromptRows(self.slot, from, first, count, false);
     }
 };
 
@@ -3324,7 +3327,8 @@ pub const ForwardCuda = struct {
     // before decode can advance them. Exact token equality guards every reuse.
     prompt_cache: ?PromptCache = null,
     /// Checkpointed prompts whose cache rows other requests have taken or may
-    /// take. Only a one-slot ROCm server keeps them (ZINC_PROMPT_CACHE_MB).
+    /// take. Only ROCm keeps them (ZINC_PROMPT_CACHE_MB): on a server with one
+    /// request slot, and for all of Qwen4's slots together.
     prompts: ?prompt_store.PromptStore(PromptDevice) = null,
     /// The current sequence writes no cache row below this one again, or no
     /// prompt set aside needs it (claimRows).
@@ -4995,11 +4999,7 @@ pub const ForwardCuda = struct {
             .previous => {},
         }
         try self.settleSsmRollback();
-        // As decodeBatch: a row at a position its slot's checkpoint holds
-        // overwrites that prefix.
-        for (positions, slots) |pos, slot| if (s.prompt_caches[slot]) |*cache| {
-            if (pos < cache.tokens.len) cache.valid = false;
-        };
+        for (positions, slots) |pos, slot| self.voidCheckpoint(slot, pos);
         try self.q4PassBegin(src, positions, slots);
     }
 
@@ -5089,17 +5089,14 @@ pub const ForwardCuda = struct {
     /// in the rings (Q4SlotRings), where the next pass passes it over. `eos_id`:
     /// nothing is drafted after it.
     pub fn slotDraftCycle(self: *ForwardCuda, requests: []const SlotDraftRequest, eos_id: u32, out: []SlotDraftTokens) !void {
-        const s = self.q4_slots orelse return error.SlotStateNotAllocated;
+        if (self.q4_slots == null) return error.SlotStateNotAllocated;
         std.debug.assert(requests.len <= slot_draft_requests and out.len == requests.len);
         if (self.q4_open != null or self.q4_inflight != null) return error.SlotPassRunning;
         errdefer self.slotPassAbort();
         self.directLaunches(true);
         // A drafting cycle of one request may have left its state elsewhere.
         try self.homeQ4Slot(.keep);
-        // As slotPassBegin: these rows may overwrite a checkpoint's.
-        for (requests) |*r| if (s.prompt_caches[r.slot]) |*cache| {
-            if (r.position() < cache.tokens.len) cache.valid = false;
-        };
+        for (requests) |*r| self.voidCheckpoint(r.slot, r.position());
         if (self.dflash != null) return self.slotBlockCycle(requests, eos_id, out);
 
         var timer = try host_io.Timer.start();
@@ -5959,6 +5956,7 @@ pub const ForwardCuda = struct {
         self.installQ4Slot(0);
         self.n_slots = n;
         self.slot_ctx = slot_ctx;
+        self.keepPrompts() catch |err| log.warn("Prompt cache: prompts lose their slot for good ({s})", .{@errorName(err)});
         self.residentRowsInit();
         self.attentionRowsInit();
         log.info("Qwen4: {d} request slots of {d} tokens, {s} KV cache, decoded {s}", .{ n, slot_ctx, @tagName(self.kv_format), if (s.batched) "together" else "one after another" });
@@ -6066,14 +6064,31 @@ pub const ForwardCuda = struct {
     }
 
     fn nextSlotMove(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32, end: u32) !?slot_pool.Action {
-        return pool.next(slot, end, slotHostRoom()) catch |err| {
-            const mib = 1024 * 1024;
-            log.err("Qwen4: no memory for the K/V of {d} tokens in slot {d}: the slots use their {d} MiB of device memory and {d} MiB of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{
-                end, slot, pool.budget / mib, pool.hostBytes() / mib, (host_memory.available() orelse 0) / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib,
-            });
-            try self.checkExecution();
-            return err;
-        };
+        while (true) {
+            const action = pool.next(slot, end, slotHostRoom()) catch |err| {
+                if (!pool.keysFill(slot) and self.shrinkPrompts()) continue;
+                return self.noSlotMemory(pool, slot, end, err);
+            };
+            // Prompts set aside give way before a conversation that has a slot,
+            // if it is system memory that lacks.
+            if (action) |a| if (a == .drop and !pool.keysFill(slot) and self.shrinkPrompts()) continue;
+            return action;
+        }
+    }
+
+    fn noSlotMemory(self: *ForwardCuda, pool: *const slot_pool.SlotPool, slot: u32, end: u32, err: anyerror) anyerror {
+        const mib = 1024 * 1024;
+        log.err("Qwen4: no memory for the K/V of {d} tokens in slot {d}: the slots use their {d} MiB of device memory and {d} MiB of system memory, which has {d} MiB available ({d} MiB of it stay free)", .{
+            end, slot, pool.budget / mib, pool.hostBytes() / mib, (host_memory.available() orelse 0) / mib, native_memory_estimate.qwen4_split_host_reserve_bytes / mib,
+        });
+        try self.checkExecution();
+        return err;
+    }
+
+    /// Free some system memory that prompts set aside hold; false when they
+    /// hold none.
+    fn shrinkPrompts(self: *ForwardCuda) bool {
+        return if (self.prompts) |*store| store.shrink(.{ .fwd = self }) else false;
     }
 
     /// System memory that K/V rows may still take.
@@ -6121,6 +6136,9 @@ pub const ForwardCuda = struct {
                 work.to_device += span.to - span.from;
             },
             .drop => |other| {
+                // Where the device has no room for its index keys, system memory
+                // may still keep all of it.
+                if (pool.keysFill(slot)) self.setAsidePrompt(other);
                 self.forgetSlot(pool, other);
                 self.shrinkSlot(other, 0);
                 work.dropped += 1;
@@ -6131,7 +6149,17 @@ pub const ForwardCuda = struct {
     /// The conversation that `slot` keeps is of no more use.
     fn forgetSlot(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32) void {
         if (self.q4_slots.?.prompt_caches[slot]) |*cache| cache.valid = false;
+        if (self.prompts) |*store| store.forgetCurrent(.{ .fwd = self, .slot = slot });
         pool.used[slot] = 0;
+    }
+
+    /// `slot` is about to write its row at `pos`. A checkpoint that covers it
+    /// is void then, and so are the copies of that conversation's rows.
+    fn voidCheckpoint(self: *ForwardCuda, slot: u32, pos: u32) void {
+        const cache = if (self.q4_slots.?.prompt_caches[slot]) |*c| c else return;
+        if (pos >= cache.tokens.len) return;
+        cache.valid = false;
+        if (self.prompts) |*store| store.forgetCurrent(.{ .fwd = self, .slot = slot });
     }
 
     /// Free the memory of `slot`'s positions from `rows` on.
@@ -6717,7 +6745,7 @@ pub const ForwardCuda = struct {
         if (self.dflash) |*df| df.startText(self.activeSlot(), tokens);
         // Prompts of one application begin alike, with its instructions and
         // tools. Where this one parts from one set aside, the next may too.
-        const shared: usize = if (self.prompts) |*store| store.commonPrefix(tokens) / chunk * chunk else 0;
+        const shared: usize = if (self.prompts) |*store| @max(store.commonPrefix(tokens), self.commonWithSlots(tokens)) / chunk * chunk else 0;
         const share = shared > self.last_prefill_cached and shared < checkpoint;
         var next: u32 = 0;
         var start: usize = self.last_prefill_cached;
@@ -6753,7 +6781,7 @@ pub const ForwardCuda = struct {
                 next = try self.prefillSpan(tokens, start, end - start, chunk, if (cache_on and checkpoint > start and checkpoint <= end and (checkpoint - start) % chunk == 0) checkpoint - start else 0, prime_chunks);
                 if (share and end == shared) {
                     try self.checkpointPrompt(tokens[0..end]);
-                    try self.sharePrompt();
+                    try self.sharePrompt(self.activeSlot());
                 }
                 start = end;
                 continue;
@@ -6768,7 +6796,7 @@ pub const ForwardCuda = struct {
             }
             if (cache_on and (end == checkpoint or (share and end == shared))) {
                 try self.checkpointPrompt(tokens[0..end]);
-                if (end != checkpoint) try self.sharePrompt();
+                if (end != checkpoint) try self.sharePrompt(self.activeSlot());
             }
             start = end;
         }
@@ -6889,9 +6917,10 @@ pub const ForwardCuda = struct {
     }
 
     /// The current sequence is about to write cache rows up to `end`: none of
-    /// them may stay the only copy of a prompt set aside.
+    /// them may stay the only copy of a prompt set aside. In request slots none
+    /// is (copyAsideRows).
     fn claimRows(self: *ForwardCuda, end: u32) void {
-        if (end <= self.own_rows) return;
+        if (end <= self.own_rows or self.q4_slots != null) return;
         const store = if (self.prompts) |*s| s else return;
         const reach = @min(self.max_ctx, std.mem.alignForward(u32, end, prompt_store.segment_rows));
         const before = store.copied;
@@ -6899,8 +6928,24 @@ pub const ForwardCuda = struct {
         self.own_rows = reach;
         var timer: ?host_io.Timer = host_io.Timer.start() catch null;
         store.protect(.{ .fwd = self }, from, reach);
+        logCopied(store, before, &timer);
+    }
+
+    /// Copy all rows of the prompts just set aside in request slot `slot` to
+    /// system memory. The slot's memory may go to another conversation at any
+    /// time (slot_pool.zig), so none may be left with the only copy.
+    fn copyAsideRows(self: *ForwardCuda, slot: u32) void {
+        if (self.q4_slots == null) return;
+        const store = if (self.prompts) |*s| s else return;
+        const before = store.copied;
+        var timer: ?host_io.Timer = host_io.Timer.start() catch null;
+        store.protect(.{ .fwd = self, .slot = slot }, 0, self.max_ctx);
+        logCopied(store, before, &timer);
+    }
+
+    fn logCopied(store: *const prompt_store.PromptStore(PromptDevice), before: u64, timer: *?host_io.Timer) void {
         if (store.copied > before) log.info("Prompt cache: copied the rows of {d} tokens to system memory in {d:.1} ms; it holds {d} MiB", .{
-            store.copied - before, if (timer) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0, store.held / (1024 * 1024),
+            store.copied - before, if (timer.*) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0, store.held / (1024 * 1024),
         });
     }
 
@@ -6910,37 +6955,45 @@ pub const ForwardCuda = struct {
         var bytes: usize = 0;
         for (self.layer_is_attn, 0..) |attn, li| if (attn) {
             bytes += 2 * rows * try self.kv_format.rowBytes(self.d.kv_dim);
-            if (self.indexKeys(li)) |keys| bytes += rows / keys.per * keys.bytes;
+            if (self.indexKeys(0, li)) |keys| bytes += rows / keys.per * keys.bytes;
         };
         return std.mem.alignForward(usize, bytes, buffer.map_page);
     }
 
-    /// Layer `li`'s pooled index keys, one for every `per` positions.
-    fn indexKeys(self: *const ForwardCuda, li: usize) ?struct { buf: *const CudaBuffer, per: u32, bytes: usize } {
+    /// Layer `li`'s K and V in request slot `slot`.
+    fn cachesOf(self: *const ForwardCuda, slot: u32, li: usize) [2]*const CudaBuffer {
+        const s = self.q4_slots orelse return .{ &self.kv_k[li], &self.kv_v[li] };
+        const at = @as(usize, slot) * s.layers + li;
+        return .{ &s.view_kv_k[at], &s.view_kv_v[at] };
+    }
+
+    /// Its pooled index keys, one for every `per` positions.
+    fn indexKeys(self: *const ForwardCuda, slot: u32, li: usize) ?struct { buf: *const CudaBuffer, per: u32, bytes: usize } {
         const st = if (self.q4) |*st| st else return null;
         const qsa = if (st.qsa) |*qsa| qsa else return null;
         if (li >= qsa.layers.len) return null;
-        const keys = if (qsa.layers[li]) |*l| &l.pooled else return null;
+        const own = if (qsa.layers[li]) |*l| &l.pooled else return null;
+        const keys = if (self.q4_slots) |s| &s.view_qsa_pooled[@as(usize, slot) * s.layers + li] else own;
         return .{ .buf = keys, .per = qsa.kpool, .bytes = @as(usize, qsa.dim) * 2 };
     }
 
-    /// Copy `count` cache rows from row `first` on, all in one piece, between
-    /// the device and a PromptStore piece: each attention layer's K and V, and
-    /// the index keys of their blocks. By a kernel, since HIP copies no range
-    /// that several rocm_map_pages back.
-    fn movePromptRows(self: *ForwardCuda, piece: *const CudaBuffer, first: u32, count: u32, save: bool) !void {
+    /// Copy `count` cache rows of `slot` from row `first` on, all in one piece,
+    /// between the device and a PromptStore piece: each attention layer's K and
+    /// V, and the index keys of their blocks. By a kernel, since HIP copies no
+    /// range that several rocm_map_pages back.
+    fn movePromptRows(self: *ForwardCuda, slot: u32, piece: *const CudaBuffer, first: u32, count: u32, save: bool) !void {
         const rows = prompt_store.segment_rows;
         const row = try self.kv_format.rowBytes(self.d.kv_dim);
         const in_piece = first % rows;
         var cmd = try command.beginCommand(self.ctx);
         var at: usize = 0;
-        for (self.layer_is_attn, self.kv_k, self.kv_v, 0..) |attn, *k, *v, li| {
+        for (self.layer_is_attn, 0..) |attn, li| {
             if (!attn) continue;
-            for ([2]*const CudaBuffer{ k, v }) |cache| {
+            for (self.cachesOf(slot, li)) |cache| {
                 try self.movePromptBytes(&cmd, cache, first * row, piece, at + in_piece * row, count * row, save);
                 at += rows * row;
             }
-            if (self.indexKeys(li)) |keys| {
+            if (self.indexKeys(slot, li)) |keys| {
                 // Both ends are block ends (wholeBlocks).
                 try self.movePromptBytes(&cmd, keys.buf, first / keys.per * keys.bytes, piece, at + in_piece / keys.per * keys.bytes, count / keys.per * keys.bytes, save);
                 at += rows / keys.per * keys.bytes;
@@ -6980,15 +7033,18 @@ pub const ForwardCuda = struct {
     fn recallPrompt(self: *ForwardCuda, tokens: []const u32, prime_mtp: bool) void {
         const store = if (self.prompts) |*s| s else return;
         const need = PromptNeed{ .primed = prime_mtp and self.dflash == null, .force_block = self.force_block_ssm };
-        const here = if (self.prompt_cache) |*c| (if (need.accepts(c)) promptPrefixReuse(c, tokens) else 0) else 0;
+        const here = if (self.promptCacheSlot().*) |*c| (if (need.accepts(c)) promptPrefixReuse(c, tokens) else 0) else 0;
+        self.branchFromSlot(store, tokens, need, here);
         const wanted = store.find(tokens, need);
         if (here > 0 and (wanted == null or wanted.?.tokens.len <= here)) return;
         // Making room for the current prompt costs the oldest their place.
         if (wanted) |prompt| store.touch(prompt);
-        self.setAsidePrompt();
+        self.setAsidePrompt(self.activeSlot());
         // So may memory for the rows of the one that comes back.
-        if (store.find(tokens, need)) |prompt| if (self.paged) |*p| if (prompt.tokens.len > p.rows)
-            self.setRows(@intCast(prompt.tokens.len)) catch return;
+        if (store.find(tokens, need)) |prompt| {
+            const rows: u32 = @intCast(prompt.tokens.len);
+            if (self.q4_slots) |s| self.holdSlot(s.active, rows) catch return else if (self.paged) |*p| if (rows > p.rows) self.setRows(rows) catch return;
+        }
         const prompt = store.find(tokens, need) orelse return;
         const n = prompt.tokens.len;
         const saved = prompt.rows.count;
@@ -6997,13 +7053,13 @@ pub const ForwardCuda = struct {
             log.warn("A prompt set aside did not come back ({s}); reading it again", .{@errorName(err)});
             break :failed false;
         };
-        store.release(.{ .fwd = self }, prompt, ok);
+        store.release(self.promptDevice(), prompt, ok);
         if (ok) log.info("Prompt cache: {d} tokens are back, {d} of them from system memory, in {d:.1} ms", .{ n, saved, if (timer) |*t| @as(f64, @floatFromInt(t.read())) / std.time.ns_per_ms else 0 });
     }
 
     /// Bring `prompt`'s rows back and make it the checkpoint.
     fn bringBackPrompt(self: *ForwardCuda, store: *prompt_store.PromptStore(PromptDevice), prompt: *prompt_store.PromptStore(PromptDevice).Prompt) !void {
-        try store.bringBack(.{ .fwd = self }, prompt);
+        try store.bringBack(self.promptDevice(), prompt);
         const cache = try self.ensurePromptCache();
         cache.valid = false;
         const state = &prompt.state;
@@ -7020,34 +7076,94 @@ pub const ForwardCuda = struct {
         cache.valid = true;
     }
 
-    /// Keep the checkpointed prompt: another is about to take the cache. One
-    /// without a checkpoint, or without memory for its state, is forgotten.
-    fn setAsidePrompt(self: *ForwardCuda) void {
+    /// The active slot's cache, as the store sees it.
+    fn promptDevice(self: *ForwardCuda) PromptDevice {
+        return .{ .fwd = self, .slot = self.activeSlot() };
+    }
+
+    /// How many of `tokens` the conversation in another request slot begins
+    /// with, of the one that shares the most.
+    fn commonWithSlots(self: *const ForwardCuda, tokens: []const u32) u32 {
+        const s = self.q4_slots orelse return 0;
+        var most: usize = 0;
+        for (s.prompt_caches, 0..) |*cache, slot| if (slot != s.active) if (cache.*) |*c| if (c.valid) {
+            most = @max(most, std.mem.findDiff(u32, c.tokens, tokens) orelse c.tokens.len);
+        };
+        return @intCast(most);
+    }
+
+    /// The request slot besides `slot` with the longest conversation that
+    /// `tokens` go on from, if it has more than `least` of them.
+    fn slotLeading(self: *const ForwardCuda, slot: u32, tokens: []const u32, need: PromptNeed, least: usize) ?struct { slot: u32, len: usize } {
+        const s = self.q4_slots orelse return null;
+        var most = least;
+        var from: ?u32 = null;
+        for (s.prompt_caches, 0..) |*cache, other| if (other != slot) if (cache.*) |*c| if (need.accepts(c)) {
+            const n = promptPrefixReuse(c, tokens);
+            if (n <= most) continue;
+            most = n;
+            from = @intCast(other);
+        };
+        return .{ .slot = from orelse return null, .len = most };
+    }
+
+    /// `tokens` may go on from a conversation that another request slot has,
+    /// further than from the `here` tokens of the active slot's own or from any
+    /// prompt set aside: a second reply asked for while the first is written.
+    /// Keep a copy of that beginning, which both can use.
+    fn branchFromSlot(self: *ForwardCuda, store: *prompt_store.PromptStore(PromptDevice), tokens: []const u32, need: PromptNeed, here: usize) void {
+        const aside = if (store.find(tokens, need)) |prompt| prompt.tokens.len else 0;
+        const from = self.slotLeading(self.activeSlot(), tokens, need, @max(here, aside)) orelse return;
+        self.sharePrompt(from.slot) catch {};
+    }
+
+    /// Keep the prompt checkpointed in `slot`: another is about to take its
+    /// cache. One without a checkpoint, or without memory for its state, is
+    /// forgotten.
+    fn setAsidePrompt(self: *ForwardCuda, slot: u32) void {
         self.own_rows = 0;
-        const cache = if (self.prompt_cache) |*c| c else return;
+        const cache = if (self.promptCacheOf(slot).*) |*c| c else return;
         const valid = cache.valid;
         cache.valid = false;
         const store = if (self.prompts) |*s| s else return;
-        const device = PromptDevice{ .fwd = self };
+        const device = PromptDevice{ .fwd = self, .slot = slot };
         if (!valid or !self.wholeBlocks(cache.tokens.len)) return store.forgetCurrent(device);
-        const state = self.savePromptState(cache) catch |err| {
+        var state = self.savePromptState(cache) catch |err| {
             log.debug("Prompt cache: no copy of a {d}-token prompt's state ({s})", .{ cache.tokens.len, @errorName(err) });
             return store.forgetCurrent(device);
         };
+        if (!self.roomAside(store, cache.tokens.len, &state)) {
+            state.deinit(device);
+            return store.forgetCurrent(device);
+        }
         const tokens = cache.tokens;
         cache.tokens = &.{};
         store.setAside(device, tokens, state) catch |err|
             log.debug("Prompt cache: a prompt was not kept ({s})", .{@errorName(err)});
+        self.copyAsideRows(slot);
     }
 
-    /// Keep the beginning just checkpointed for other prompts that start with it.
-    fn sharePrompt(self: *ForwardCuda) !void {
+    /// Whether `store` can keep a prompt of `n` tokens with `state`. All rows of
+    /// one in a request slot are copied (copyAsideRows): too long for that, it
+    /// would cost the others their place and then its own.
+    fn roomAside(self: *const ForwardCuda, store: *const prompt_store.PromptStore(PromptDevice), n: usize, state: *const PromptState) bool {
+        if (self.q4_slots == null or store.fits(n, state)) return true;
+        log.info("Prompt cache: {d} tokens are too many for {d} MiB of system memory (ZINC_PROMPT_CACHE_MB); their next turn reads them again", .{ n, store.budget / (1024 * 1024) });
+        return false;
+    }
+
+    /// Keep the beginning checkpointed in `slot` for other prompts that start
+    /// with it.
+    fn sharePrompt(self: *ForwardCuda, slot: u32) !void {
         const store = if (self.prompts) |*s| s else return;
-        const cache = &self.prompt_cache.?;
+        const cache = &self.promptCacheOf(slot).*.?;
         if (!cache.valid or !self.wholeBlocks(cache.tokens.len)) return;
-        const state = self.savePromptState(cache) catch return self.checkExecution();
-        store.addShared(.{ .fwd = self }, cache.tokens, state) catch return self.checkExecution();
+        const device = PromptDevice{ .fwd = self, .slot = slot };
+        var state = self.savePromptState(cache) catch return self.checkExecution();
+        if (!self.roomAside(store, cache.tokens.len, &state)) return state.deinit(device);
+        store.addShared(device, cache.tokens, state) catch return self.checkExecution();
         log.info("Prompt cache: kept the {d} tokens this prompt begins with, as another did", .{cache.tokens.len});
+        self.copyAsideRows(slot);
     }
 
     /// Whether `n` tokens end with a whole QSA block. The raw keys of a part
@@ -7074,8 +7190,11 @@ pub const ForwardCuda = struct {
     /// The prompt checkpoint prefill captures and restores: the one sequence's,
     /// or with Qwen4's request slots the active slot's.
     fn promptCacheSlot(self: *ForwardCuda) *?PromptCache {
-        if (self.q4_slots) |s| return &s.prompt_caches[s.active];
-        return &self.prompt_cache;
+        return self.promptCacheOf(self.activeSlot());
+    }
+
+    fn promptCacheOf(self: *ForwardCuda, slot: u32) *?PromptCache {
+        return if (self.q4_slots) |s| &s.prompt_caches[slot] else &self.prompt_cache;
     }
 
     fn ensurePromptCache(self: *ForwardCuda) !*PromptCache {
@@ -7258,15 +7377,21 @@ pub const ForwardCuda = struct {
         return n;
     }
 
-    /// How many of `tokens` a prefill on Qwen4 request slot `slot` would take
-    /// from its checkpoint: all the checkpoint holds when it leads `tokens`
-    /// (restorePromptPrefix), else none. Without slots, or with the prompt
-    /// cache off, none.
+    /// What a prefill of `tokens` on Qwen4 request slot `slot` saves, in
+    /// tokens: those the slot's checkpoint holds when it leads them
+    /// (restorePromptPrefix), or that another slot's does or a prompt set aside
+    /// (recallPrompt), less what the copy takes. Without slots, or with the
+    /// prompt cache off, none.
     pub fn slotPrefixReuse(self: *const ForwardCuda, slot: u32, tokens: []const u32) usize {
         const s = self.q4_slots orelse return 0;
         if (slot >= s.n) return 0;
-        const cache = if (s.prompt_caches[slot]) |*c| c else return 0;
-        return promptPrefixReuse(cache, tokens);
+        const own = if (s.prompt_caches[slot]) |*c| promptPrefixReuse(c, tokens) else 0;
+        const store = if (self.prompts) |*p| p else return own;
+        const need = PromptNeed{ .primed = false, .force_block = self.force_block_ssm };
+        var most = if (store.find(tokens, need)) |prompt| prompt.tokens.len else 0;
+        if (self.slotLeading(slot, tokens, need, most)) |other| most = other.len;
+        // Copying takes about a 64th of the time that reading them does.
+        return @max(own, most -| (most / 64 + 1));
     }
 
     /// Tokens of Qwen4 request slot `slot`'s checkpoint that a prefill of
@@ -10955,7 +11080,8 @@ pub const ForwardCuda = struct {
             pool.enter(slot);
             // A prompt that does not go on from the slot's conversation takes
             // its place, but not in system memory.
-            if (self.slotPrefixReuse(slot, tokens) == 0) {
+            if ((if (self.promptCacheOf(slot).*) |*c| promptPrefixReuse(c, tokens) else 0) == 0) {
+                self.setAsidePrompt(slot);
                 self.forgetSlot(pool, slot);
                 const p = &pool.slots[slot];
                 if (p.device < p.rows) self.shrinkSlot(slot, p.device);
@@ -12585,10 +12711,10 @@ pub const ForwardCuda = struct {
         // the one sequence, or in the slot that row decodes on.
         if (self.q4_slots) |s| {
             for (positions, slots) |pos, slot| if (slot < s.n) if (s.prompt_caches[slot]) |*cache| {
-                if (pos < cache.tokens.len) cache.valid = false;
+                if (cache.valid and pos < cache.tokens.len) self.setAsidePrompt(slot);
             };
         } else if (self.prompt_cache) |*cache| {
-            for (positions) |pos| if (cache.valid and pos < cache.tokens.len) self.setAsidePrompt();
+            for (positions) |pos| if (cache.valid and pos < cache.tokens.len) self.setAsidePrompt(0);
         }
         if (self.q4 != null) {
             // One slot is the ordinary decode state. Several decode one row

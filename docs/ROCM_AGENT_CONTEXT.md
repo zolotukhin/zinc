@@ -118,23 +118,27 @@ usage; `/stats` and the prefill timing log count only tokens actually computed.
 The KV cache of a one-slot server holds one conversation. A request that does
 not continue it, such as a chat title, a subagent's task or a second chat, used
 to cost it its rows, and its next turn read the whole history again. A Qwen or
-Inkling server on ROCm now sets such a conversation aside, and so does Glimmer's
-packed engine, with one slot or several:
+Inkling server on ROCm now sets such a conversation aside. Qwen4's request slots
+do so too, for a conversation that has to give up its slot (up to 0.7.0 it was
+forgotten), and so does Glimmer's packed engine, with one slot or several:
 
-- **Its rows stay in VRAM.** Only those the next request writes over are copied
-  to system memory first: 12,224 bytes a token for Qwen4 with the Q8 cache (13,376 in 0.6.0),
-  39,168 for Qwen 3.8 27B with it, 32,768 for Inkling, 36,864 with its
-  drafter, and 6,760 for Glimmer. The checkpoint's state goes there as well.
+- **Its rows stay in VRAM** on a one-slot server. Only those the next request
+  writes over are copied to system memory first. From one of several slots all
+  are copied, since the slots share their memory. A token takes 12,224 bytes for
+  Qwen4 with the Q8 cache (13,376 in 0.6.0), 39,168 for Qwen 3.8 27B with it,
+  32,768 for Inkling, 36,864 with its drafter, and 6,760 for Glimmer. The
+  checkpoint's state goes there as well.
   On a 16 GB card Qwen4's experts take that VRAM back, so there all of its rows on
   the card are copied, 2.8 GiB at most. Those past 262,144 tokens are in system
   memory already and stay where they are.
 - **Its next turn copies them back** and goes on from the checkpoint, with the
-  reply it would get had nothing come between. A conversation of Glimmer's can
-  come back into any slot.
+  reply it would get had nothing come between. It can come back into any slot.
 - **Prompts that begin alike share the copies.** When a prompt parts from an
   earlier one, the server also keeps a checkpoint at the last chunk boundary
   they share. The next prompt with that beginning, such as another
-  subagent's with the same instructions, starts from there.
+  subagent's with the same instructions, starts from there. With several Qwen4
+  slots the earlier one may still be running in another slot, and a second reply
+  asked for while the first is written starts from the first one's checkpoint.
 - **A client that hangs up** while its prompt is read frees the server at the
   next chunk boundary. What was read is kept for its next try.
 
@@ -163,6 +167,10 @@ With `-c 1048576`, two conversations of 660,367 and 371,440 tokens took turns th
 same way: their next turns started after 0.62 and 0.31 seconds, against 76.7 and
 39.7 when they are read in full. The default budget holds both on that machine,
 which has 91 GiB of memory.
+
+On a server with eight request slots, twelve chats of about 40,000 tokens took turns
+(2026-12-27), so that each had lost its slot by its second turn. The first token of
+that turn came after 0.2 seconds, and after 3.7 in 0.7.0.
 
 Qwen 3.8 27B with its NextN block and Inkling 2 Mini, each at its default of
 262,144 tokens, on the same day. Their replies were also the ones of a full read:
