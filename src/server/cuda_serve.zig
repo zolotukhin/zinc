@@ -113,11 +113,12 @@ pub const Forward = union(enum) {
         }
     }
 
-    /// Whether `slot` can have a text of `rows` tokens while the replies in the
-    /// slots `beside` go on. Qwen4's conversations can use system memory instead.
+    /// Whether `slot` can have a text of `rows` tokens while the requests in the
+    /// slots `beside` go on. Qwen4's conversations can use system memory too.
     fn fits(self: Forward, slot: u32, rows: usize, pictures: bool, beside: []const u32) bool {
         return switch (self) {
-            .gemma, .inkling, .qwen => true,
+            .gemma, .inkling => true,
+            .qwen => |q| q.fitsSlot(slot, @intCast(rows), beside),
             .glimmer => |g| if (comptime is_rocm) g.fits(slot, @intCast(rows), pictures, beside) else unreachable,
         };
     }
@@ -332,6 +333,8 @@ const PromptProgress = struct {
     /// How often it paused, and where the last time.
     pauses: u32 = 0,
     paused_at: usize = 0,
+    /// The log says that it waits for memory.
+    told: bool = false,
 };
 
 /// Whether to go on reading a request's prompt. Its client is checked every
@@ -982,6 +985,7 @@ pub const ServeEngine = struct {
             var rows: [slot_pipeline.max_rows]slot_pipeline.RowState = undefined;
             e.mutex.lock();
             defer e.mutex.unlock();
+            const due = self.promptDue();
             for (slots, live, rows[0..slots.len]) |slot, alive, *row| {
                 // A row whose request ended has released its slot.
                 const req = if (e.sched.slots[slot]) |*r| r else return false;
@@ -996,13 +1000,15 @@ pub const ServeEngine = struct {
                 };
             }
             const arrival = e.sched.pending.items.len != 0 and e.sched.hasFreeSlot();
-            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or self.promptDue());
+            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or due);
         }
 
-        /// Whether a prompt waits whose turn has come.
+        /// Whether a prompt waits whose turn has come, and not for memory. The
+        /// caller holds the mutex.
         fn promptDue(self: *SlotPassHost) bool {
+            const e = self.engine;
             const tm = if (self.timer.*) |*tm| tm else return false;
-            return self.engine.sched.pendingPrefill().len != 0 and self.engine.turns.mayRead(tm.read());
+            return e.sched.pendingPrefill().len != 0 and e.turns.mayRead(tm.read()) and e.nextPromptLocked(self.timer) != null;
         }
 
         pub fn publish(self: *SlotPassHost, slots: []const u32, live: []bool, out: []const u32) void {
@@ -1361,34 +1367,60 @@ pub const ServeEngine = struct {
 
     /// The slot whose prompt to read next, if one waits (prompt_turns.zig).
     fn nextPrompt(self: *ServeEngine, timer_opt: *?host_io.Timer) ?u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.nextPromptLocked(timer_opt);
+    }
+
+    /// nextPrompt for a caller that holds the mutex.
+    fn nextPromptLocked(self: *ServeEngine, timer_opt: *?host_io.Timer) ?u32 {
         var waiting: [scheduler_max]prompt_turns.Waiting = undefined;
         var by_age: [scheduler_max]u32 = undefined;
         const active = self.sched.activeDecoding();
         @memcpy(by_age[0..active.len], active);
-        const running = by_age[0..active.len];
-        std.mem.sort(u32, running, self, olderRequest);
+        var n = active.len;
         const slots = self.sched.pendingPrefill();
-        for (slots, waiting[0..slots.len]) |slot, *w| w.* = .{
-            .slot = slot,
-            .since = self.prompts[slot].since,
-            .tokens = self.prompts[slot].tokens,
-            .left = self.sched.slots[slot].?.text().len -| self.prompts[slot].read,
-            .room = self.roomFor(slot, running),
+        for (slots) |slot| if (self.holdsMemory(slot)) {
+            by_age[n] = slot;
+            n += 1;
         };
+        const running = by_age[0..n];
+        std.mem.sort(u32, running, self, olderRequest);
+        for (slots, waiting[0..slots.len]) |slot, *w| {
+            w.* = .{
+                .slot = slot,
+                .since = self.prompts[slot].since,
+                .tokens = self.prompts[slot].tokens,
+                .left = self.sched.slots[slot].?.text().len -| self.prompts[slot].read,
+                .begun = self.holdsMemory(slot),
+                .room = self.roomFor(slot, running),
+            };
+            if (w.room == .now or self.prompts[slot].told) continue;
+            self.prompts[slot].told = true;
+            log.info("request {d}, {d} prompt tokens, waits: others have the memory it needs", .{ self.sched.slots[slot].?.id, w.tokens });
+        }
         const now = if (timer_opt.*) |*tm| tm.read() else 0;
         return if (self.turns.first(waiting[0..slots.len], now)) |w| w.slot else null;
     }
 
-    /// Whether the prompt in `slot` has memory beside the replies in `running`,
-    /// the oldest first.
+    /// Whether the prompt in `slot` was read in part and keeps its memory while
+    /// it pauses, as a reply does. Glimmer's give theirs to others.
+    fn holdsMemory(self: *const ServeEngine, slot: u32) bool {
+        return self.fwd == .qwen and self.prompts[slot].pauses != 0;
+    }
+
+    /// Whether the prompt in `slot` has memory beside the requests in `running`,
+    /// the oldest first. The caller holds the mutex.
     fn roomFor(self: *ServeEngine, slot: u32, running: []const u32) prompt_turns.Room {
         const req = &self.sched.slots[slot].?;
         // No less than `makeWay` asks for right after, or the reply would be put off again at once.
         const rows = req.text().len + @min(req.params.max_tokens -| req.generated_tokens.items.len, room_to_grow) + rows_ahead;
-        const pictures = self.requestPictures(req.id).len > 0;
+        const chan = self.registry.get(req.id);
+        const pictures = if (chan) |c| c.pictures.len > 0 else false;
         if (running.len == 0 or self.fwd.fits(slot, rows, pictures, running)) return .now;
-        // A cancelled one only leaves.
-        if (self.requestCancelled(req.id)) return .now;
+        // A cancelled one only leaves, and so does one whose channel is gone,
+        // as in requestCancelled.
+        if (if (chan) |c| c.cancelled else true) return .now;
         var older: usize = 0;
         while (older < running.len and self.olderRequest(running[older], slot)) older += 1;
         return if (self.fwd.fits(slot, rows, pictures, running[0..older])) .soon else .later;
