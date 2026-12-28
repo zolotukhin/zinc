@@ -85,7 +85,8 @@ pub const Turns = struct {
         return if (late[0]) self.due(a) < self.due(b) else a.left < b.left;
     }
 
-    /// When a prompt has taken twice the time that it takes alone.
+    /// When a prompt has taken twice the time that it takes alone: it is late
+    /// from then on, and goes before the others.
     fn due(self: *const Turns, w: Waiting) u64 {
         return w.since + 2 * self.token_ns * w.tokens;
     }

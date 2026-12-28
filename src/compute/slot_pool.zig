@@ -464,6 +464,8 @@ test "a prompt that does not fit beside those that run can tell how much it lack
     try std.testing.expectEqual(@as(?u64, 0), pool.hostNeed(0, context, &.{0}));
     try t.hold(0, 300000);
     try std.testing.expectEqual(@as(?u64, 0), pool.hostNeed(0, context, &.{ 0, 1 }));
+    // Beside it, all of its text counts from the start, before any is read.
+    try std.testing.expect(pool.hostNeed(1, 20000, &.{0}).? >= kv * (300000 + 20000 - 262144));
 
     // A short one fits beside it, and one as long does with system memory.
     pool.take(1);

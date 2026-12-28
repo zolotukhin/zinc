@@ -982,10 +982,6 @@ pub const ServeEngine = struct {
 
         pub fn mayRunAhead(self: *SlotPassHost, slots: []const u32, live: []const bool) bool {
             const e = self.engine;
-            // Before this locks the mutex, since nextPrompt does so itself
-            // (requestPictures, requestCancelled). All else that it reads and
-            // notes is the worker's own, and passes run on the worker's thread.
-            const due = self.promptDue();
             var rows: [slot_pipeline.max_rows]slot_pipeline.RowState = undefined;
             e.mutex.lock();
             defer e.mutex.unlock();
@@ -1003,14 +999,15 @@ pub const ServeEngine = struct {
                 };
             }
             const arrival = e.sched.pending.items.len != 0 and e.sched.hasFreeSlot();
-            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or due);
+            return slot_pipeline.runAheadAllowed(rows[0..slots.len], arrival or self.promptDue());
         }
 
-        /// Whether a prompt waits whose turn has come, and not for memory.
+        /// Whether a prompt waits whose turn has come, and not for memory. The
+        /// caller holds the mutex.
         fn promptDue(self: *SlotPassHost) bool {
             const e = self.engine;
             const tm = if (self.timer.*) |*tm| tm else return false;
-            return e.sched.pendingPrefill().len != 0 and e.turns.mayRead(tm.read()) and e.nextPrompt(self.timer) != null;
+            return e.sched.pendingPrefill().len != 0 and e.turns.mayRead(tm.read()) and e.nextPromptLocked(self.timer) != null;
         }
 
         pub fn publish(self: *SlotPassHost, slots: []const u32, live: []bool, out: []const u32) void {
@@ -1369,6 +1366,13 @@ pub const ServeEngine = struct {
 
     /// The slot whose prompt to read next, if one waits (prompt_turns.zig).
     fn nextPrompt(self: *ServeEngine, timer_opt: *?host_io.Timer) ?u32 {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        return self.nextPromptLocked(timer_opt);
+    }
+
+    /// nextPrompt for a caller that holds the mutex.
+    fn nextPromptLocked(self: *ServeEngine, timer_opt: *?host_io.Timer) ?u32 {
         var waiting: [scheduler_max]prompt_turns.Waiting = undefined;
         var by_age: [scheduler_max]u32 = undefined;
         const active = self.sched.activeDecoding();
@@ -1405,15 +1409,16 @@ pub const ServeEngine = struct {
     }
 
     /// Whether the prompt in `slot` has memory beside the requests in `running`,
-    /// the oldest first.
+    /// the oldest first. The caller holds the mutex.
     fn roomFor(self: *ServeEngine, slot: u32, running: []const u32) prompt_turns.Room {
         const req = &self.sched.slots[slot].?;
         // No less than `makeWay` asks for right after, or the reply would be put off again at once.
         const rows = req.text().len + @min(req.params.max_tokens -| req.generated_tokens.items.len, room_to_grow) + rows_ahead;
-        const pictures = self.requestPictures(req.id).len > 0;
+        const chan = self.registry.get(req.id);
+        const pictures = if (chan) |c| c.pictures.len > 0 else false;
         if (running.len == 0 or self.fwd.fits(slot, rows, pictures, running)) return .now;
         // A cancelled one only leaves.
-        if (self.requestCancelled(req.id)) return .now;
+        if (if (chan) |c| c.cancelled else true) return .now;
         var older: usize = 0;
         while (older < running.len and self.olderRequest(running[older], slot)) older += 1;
         return if (self.fwd.fits(slot, rows, pictures, running[0..older])) .soon else .later;
