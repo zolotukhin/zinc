@@ -68,7 +68,15 @@ pub const Turns = struct {
             if (w.room == .later or (w.room == .soon and self.due(w) > now)) continue;
             if (best == null or self.before(w, best.?, now)) best = w;
         }
-        return if (best) |w| (if (w.room == .now) w else null) else null;
+        const next = best orelse return null;
+        if (next.room == .now) return next;
+        // No other begins before it. Those that have go on, as it may wait for
+        // the memory of one of them.
+        best = null;
+        for (waiting) |w| {
+            if (w.begun and (best == null or self.before(w, best.?, now))) best = w;
+        }
+        return best;
     }
 
     fn before(self: *const Turns, a: Waiting, b: Waiting, now: u64) bool {
@@ -91,6 +99,8 @@ pub const Waiting = struct {
     tokens: usize,
     /// How many are left.
     left: usize,
+    /// It was read in part and has the memory for the rest.
+    begun: bool = false,
     room: Room = .now,
 };
 
@@ -166,6 +176,10 @@ test "a short prompt overtakes a long one, which is not put off for good" {
         try std.testing.expectEqual(goes, if (t.first(&.{ next, document }, 200_000 * ms)) |w| w.slot else null);
         try std.testing.expectEqual(room == .now, t.first(&.{document}, 200_000 * ms) != null);
     }
+    // One that others have begun before goes on all the same.
+    document.room = .soon;
+    const half: Waiting = .{ .slot = 6, .since = 199_000 * ms, .tokens = 100_000, .left = 50_000, .begun = true };
+    try std.testing.expectEqual(@as(u32, 6), t.first(&.{ next, half, document }, 200_000 * ms).?.slot);
     document.room = .now;
     // Of two long ones, the one that is nearly done goes on.
     document.left = 20_000;

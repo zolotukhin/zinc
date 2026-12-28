@@ -777,7 +777,9 @@ its rows come back if there is room or if others only wait. The server always
 leaves 4 GiB of the available system memory alone. Before it would go below, it
 forgets [conversations without a slot](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns),
 the longest unused first, and then those that wait in one. Their next turns are
-read anew. With none left it answers a request that does not fit with a 503.
+read anew. A prompt that does not fit beside the requests that run waits until
+one of them has ended, and the log says so. Only one that is too long by itself
+gets a 503. In 0.7.0 both do.
 
 Moving the K/V of a step takes 10 to 20 ms. One server with `--parallel 4 -c 1048576` on the
 R9700, on 2026-12-26, whose conversations held 1,217,000 tokens in the end, with

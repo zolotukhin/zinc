@@ -6021,10 +6021,20 @@ pub const ForwardCuda = struct {
         return if (s.pool) |*pool| pool else null;
     }
 
-    /// A request takes `slot`: whatever other slots need now, its conversation
-    /// keeps its memory.
+    /// A request takes `slot`. Of the conversations that other slots' needs can
+    /// cost their memory, the one there is the last until its prompt begins.
     pub fn enterSlot(self: *ForwardCuda, slot: u32) void {
-        if (self.slotPool()) |pool| pool.enter(slot);
+        if (self.slotPool()) |pool| pool.take(slot);
+    }
+
+    /// Whether the prompt in `slot` can have memory for `rows` tokens beside the
+    /// conversations that run in the slots `beside`. What other slots keep and
+    /// prompts set aside give way to it.
+    pub fn fitsSlot(self: *const ForwardCuda, slot: u32, rows: u32, beside: []const u32) bool {
+        const pool = self.slotPool() orelse return true;
+        const need = pool.hostNeed(slot, rows, beside) orelse return false;
+        if (need <= pool.hostBytes()) return true;
+        return need <= slotHostRoom() +| pool.hostBytes() +| if (self.prompts) |*store| store.held else 0;
     }
 
     /// The request in `slot` ended. Its checkpoint's rows wait for the
@@ -7510,7 +7520,7 @@ pub const ForwardCuda = struct {
     /// Whether requests run in other slots than the active one.
     fn othersRun(self: *const ForwardCuda) bool {
         const pool = self.slotPool() orelse return false;
-        for (pool.live, 0..) |live, slot| if (live and slot != self.q4_slots.?.active) return true;
+        for (pool.use, 0..) |use, slot| if (use != .idle and slot != self.q4_slots.?.active) return true;
         return false;
     }
 

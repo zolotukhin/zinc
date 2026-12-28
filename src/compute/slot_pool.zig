@@ -11,10 +11,22 @@
 //! reads whole, stay on the device.
 //!
 //! This only decides, one step at a time; ForwardCuda.holdSlot carries the
-//! steps out.
+//! steps out. Where all of that is not enough for a prompt beside those that
+//! run, the server lets it wait for them (`hostNeed`).
 const std = @import("std");
 const paged_rows = @import("paged_rows.zig");
 const PagedRows = paged_rows.PagedRows;
+
+/// What a request does in a slot.
+pub const Use = enum {
+    /// There is none. The slot may keep a conversation for its next turn.
+    idle,
+    /// One has taken it, and its prompt has not begun. It may go on from that
+    /// conversation.
+    waits,
+    /// Its prompt or its reply has begun, and keeps the memory it has.
+    runs,
+};
 
 /// Some K/V rows of a slot: positions [from, to).
 pub const Span = struct { slot: u32, from: u32, to: u32 };
@@ -42,8 +54,7 @@ pub const SlotPool = struct {
     /// The positions of each slot's conversation, 0 without one. A slot can
     /// have memory for more.
     used: []u32,
-    /// Whether a request runs in the slot.
-    live: []bool,
+    use: []Use,
     /// When its last one ended, counted in `clock`.
     left: []u64,
     clock: u64 = 0,
@@ -59,18 +70,18 @@ pub const SlotPool = struct {
         const used = try allocator.alloc(u32, n);
         errdefer allocator.free(used);
         @memset(used, 0);
-        const live = try allocator.alloc(bool, n);
-        errdefer allocator.free(live);
-        @memset(live, false);
+        const use = try allocator.alloc(Use, n);
+        errdefer allocator.free(use);
+        @memset(use, .idle);
         const left = try allocator.alloc(u64, n);
         @memset(left, 0);
-        return .{ .slots = slots, .budget = 0, .used = used, .live = live, .left = left };
+        return .{ .slots = slots, .budget = 0, .used = used, .use = use, .left = left };
     }
 
     pub fn deinit(self: *SlotPool, allocator: std.mem.Allocator) void {
         allocator.free(self.slots);
         allocator.free(self.used);
-        allocator.free(self.live);
+        allocator.free(self.use);
         allocator.free(self.left);
         self.* = undefined;
     }
@@ -84,14 +95,19 @@ pub const SlotPool = struct {
     }
 
     /// A request takes `slot`.
+    pub fn take(self: *SlotPool, slot: u32) void {
+        self.use[slot] = .waits;
+    }
+
+    /// The request in `slot` begins, or goes on.
     pub fn enter(self: *SlotPool, slot: u32) void {
-        self.live[slot] = true;
+        self.use[slot] = .runs;
     }
 
     /// The request in `slot` ended and leaves the first `keep` positions to the
     /// conversation's next turn.
     pub fn leave(self: *SlotPool, slot: u32, keep: u32) void {
-        self.live[slot] = false;
+        self.use[slot] = .idle;
         self.used[slot] = keep;
         self.clock += 1;
         self.left[slot] = self.clock;
@@ -127,6 +143,7 @@ pub const SlotPool = struct {
             const more = p.atLeast(p.rows + 1);
             if (self.deviceBytes() + p.bytes(more) - p.bytes(p.rows) <= self.budget) {
                 if (p.hostBytes(more) - p.hostBytes(p.rows) <= host_free) return .{ .grow = more };
+                self.moved(slot, p.device); // the other may leave room on the device
                 return try self.freeOther(slot);
             }
             if (self.unused(slot, self.deviceBytes() + p.bytes(p.atLeast(rows)) - p.bytes(p.rows) - self.budget)) |act| return act;
@@ -144,11 +161,49 @@ pub const SlotPool = struct {
         return null;
     }
 
+    /// The system memory it takes for `slot` to have memory for `rows` positions
+    /// while the conversations in the slots `beside` keep theirs and grow by a
+    /// step each, or null where the device has no room for the index keys. None
+    /// beyond what `slot` has where its request runs already, or nobody is
+    /// beside it: then it has its memory, or is too long.
+    pub fn hostNeed(self: *const SlotPool, slot: u32, rows: u32, beside: []const u32) ?u64 {
+        if (self.use[slot] == .runs) return 0;
+        var need = Need{};
+        need.add(&self.slots[slot], rows);
+        var alone = true;
+        for (beside) |other| if (other != slot) {
+            need.add(&self.slots[other], self.slots[other].rows + 1);
+            alone = false;
+        };
+        if (alone or need.keys + need.kv <= self.budget) return 0;
+        if (need.keys > self.budget) return null;
+        // K/V moves in whole steps, so nearly one of them may stay empty.
+        var step = Need{};
+        step.add(&self.slots[slot], paged_rows.step);
+        return need.kv - ((self.budget - need.keys) -| step.kv);
+    }
+
+    /// Bytes that conversations take in all.
+    const Need = struct {
+        /// Of index keys, on the device.
+        keys: u64 = 0,
+        /// Of K/V rows, there or in system memory.
+        kv: u64 = 0,
+
+        fn add(self: *Need, p: *const PagedRows, rows: u32) void {
+            for (p.bufs) |b| (if (b.spills) &self.kv else &self.keys).* += b.bytes(p.atLeast(rows));
+        }
+    };
+
     /// Whether it is index keys that leave `slot` no room for its next rows.
     /// They stay on the device: more system memory would not help.
     pub fn keysFill(self: *const SlotPool, slot: u32) bool {
         const p = &self.slots[slot];
-        return self.longest(0) == null and self.deviceBytes() + p.bytes(p.atLeast(p.rows + 1)) - p.bytes(p.rows) > self.budget;
+        var now = Need{};
+        now.add(p, p.rows);
+        var then = Need{};
+        then.add(p, p.rows + 1);
+        return self.longest(0) == null and self.deviceBytes() + then.keys - now.keys > self.budget;
     }
 
     /// The next thing to do to bring the K/V rows of `slot` back to the
@@ -208,13 +263,19 @@ pub const SlotPool = struct {
     }
 
     /// The slot, other than `but`, whose conversation has waited longest: of
-    /// those with K/V `on_device`, or of all.
+    /// those without a request and with K/V `on_device`, or of all that may be
+    /// forgotten. Those that a request is about to go on from come last there.
     fn longestIdle(self: *const SlotPool, but: u32, of: enum { on_device, all }) ?u32 {
         var best: ?u32 = null;
-        for (self.slots, self.live, self.left, 0..) |*p, live, left, i| {
-            if (live or i == but or p.rows == 0) continue;
-            if (of == .on_device and p.device == 0) continue;
-            if (best == null or left < self.left[best.?]) best = @intCast(i);
+        for (self.slots, self.use, self.left, 0..) |*p, use, left, i| {
+            if (use == .runs or i == but or p.rows == 0) continue;
+            if (of == .on_device and (use == .waits or p.device == 0)) continue;
+            if (best) |b| {
+                if (use != self.use[b]) {
+                    if (use == .waits) continue;
+                } else if (left >= self.left[b]) continue;
+            }
+            best = @intCast(i);
         }
         return best;
     }
@@ -273,7 +334,7 @@ const Trial = struct {
             },
             .drop => |other| {
                 self.dropped += 1;
-                std.debug.assert(!pool.live[other]);
+                std.debug.assert(pool.use[other] != .runs);
                 pool.used[other] = 0;
                 pool.slots[other].rows = 0;
                 pool.moved(other, 0);
@@ -306,12 +367,12 @@ fn testBufs(comptime slots: usize, comptime context: u32) [slots][44]paged_rows.
     return bufs;
 }
 
-fn testPool(slots: []PagedRows, bufs: anytype, context: u32, share: u32, used: []u32, live: []bool, left: []u64) SlotPool {
+fn testPool(slots: []PagedRows, bufs: anytype, context: u32, share: u32, used: []u32, use: []Use, left: []u64) SlotPool {
     for (slots, bufs) |*p, *b| p.* = .{ .bufs = b, .max = context, .device = context, .least = 0, .rows = share };
     @memset(used, 0);
-    @memset(live, false);
+    @memset(use, .idle);
     @memset(left, 0);
-    var pool = SlotPool{ .slots = slots, .budget = 0, .used = used, .live = live, .left = left };
+    var pool = SlotPool{ .slots = slots, .budget = 0, .used = used, .use = use, .left = left };
     pool.budget = pool.deviceBytes();
     return pool;
 }
@@ -321,9 +382,9 @@ test "a long conversation takes memory that no other uses, then that of waiting 
     var bufs = testBufs(4, context);
     var slots: [4]PagedRows = undefined;
     var used: [4]u32 = undefined;
-    var live: [4]bool = undefined;
+    var use: [4]Use = undefined;
     var left: [4]u64 = undefined;
-    var t = Trial{ .pool = testPool(&slots, &bufs, context, 65536, &used, &live, &left) };
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 65536, &used, &use, &left) };
 
     // Within its share nothing happens.
     try t.hold(0, 60000);
@@ -365,9 +426,9 @@ test "without system memory the longest unused conversation is forgotten" {
     var bufs = testBufs(3, context);
     var slots: [3]PagedRows = undefined;
     var used: [3]u32 = undefined;
-    var live: [3]bool = undefined;
+    var use: [3]Use = undefined;
     var left: [3]u64 = undefined;
-    var t = Trial{ .pool = testPool(&slots, &bufs, context, 81920, &used, &live, &left), .host_free = 1 << 30 };
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 81920, &used, &use, &left), .host_free = 1 << 30 };
     try t.hold(0, 120000);
     t.pool.leave(0, 118784);
     try t.hold(1, 120000);
@@ -385,15 +446,73 @@ test "without system memory the longest unused conversation is forgotten" {
     try std.testing.expect(!t.pool.keysFill(0));
 }
 
+test "a prompt that does not fit beside those that run can tell how much it lacks" {
+    const context = 1048576;
+    var bufs = testBufs(4, context);
+    var slots: [4]PagedRows = undefined;
+    var used: [4]u32 = undefined;
+    var use: [4]Use = undefined;
+    var left: [4]u64 = undefined;
+    // K/V of 262,144 tokens on the device, and system memory for 262,144 more.
+    const kv = 22 * 576;
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 65536, &used, &use, &left), .host_free = kv * 262144 };
+    const pool = &t.pool;
+    // Alone it has what it gets, however long it is. So has one that began.
+    pool.take(0);
+    try std.testing.expectEqual(@as(?u64, 0), pool.hostNeed(0, context, &.{}));
+    try std.testing.expectEqual(@as(?u64, 0), pool.hostNeed(0, context, &.{0}));
+    try t.hold(0, 300000);
+    try std.testing.expectEqual(@as(?u64, 0), pool.hostNeed(0, context, &.{ 0, 1 }));
+
+    // A short one fits beside it, and one as long does with system memory.
+    pool.take(1);
+    const room = t.host_free + pool.hostBytes();
+    try std.testing.expect(pool.hostNeed(1, 20000, &.{0}).? <= room);
+    const need = pool.hostNeed(1, 180000, &.{0}).?;
+    try std.testing.expect(need > pool.hostBytes() and need <= room);
+    try t.hold(1, 180000);
+    try std.testing.expect(pool.hostBytes() <= need and t.dropped == 0);
+    // Another finds too little until one of them has ended.
+    pool.take(2);
+    try std.testing.expect(pool.hostNeed(2, 180000, &.{ 0, 1 }).? > room);
+    pool.leave(0, 299008);
+    try std.testing.expect(pool.hostNeed(2, 180000, &.{1}).? <= room);
+    try t.hold(2, 180000);
+    try std.testing.expect(t.dropped == 1 and used[0] == 0);
+}
+
+test "a conversation that a request has not gone on from yet is the last to be forgotten" {
+    const context = 262144;
+    var bufs = testBufs(4, context);
+    var slots: [4]PagedRows = undefined;
+    var used: [4]u32 = undefined;
+    var use: [4]Use = undefined;
+    var left: [4]u64 = undefined;
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 32768, &used, &use, &left), .host_free = 0 };
+    for (0..3) |slot| {
+        try t.hold(@intCast(slot), 32768);
+        t.pool.leave(@intCast(slot), 32768);
+    }
+    // The oldest has its next turn waiting. The others go first.
+    t.pool.take(0);
+    try t.hold(3, 60000);
+    try std.testing.expect(t.dropped == 1 and used[0] > 0 and used[1] == 0 and used[2] > 0);
+    try t.hold(3, 90000);
+    try std.testing.expect(used[0] > 0 and used[2] == 0);
+    // Without them it goes too, rather than the reply that runs.
+    try t.hold(3, 131072);
+    try std.testing.expect(t.dropped == 3 and used[0] == 0);
+}
+
 test "a conversation whose index keys find no room is told from one without system memory" {
     const context = 262144;
     var bufs = testBufs(8, context);
     var slots: [8]PagedRows = undefined;
     var used: [8]u32 = undefined;
-    var live: [8]bool = undefined;
+    var use: [8]Use = undefined;
     var left: [8]u64 = undefined;
     // Room for the keys of six whole contexts, and system memory for all.
-    var t = Trial{ .pool = testPool(&slots, &bufs, context, 16384, &used, &live, &left) };
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 16384, &used, &use, &left) };
     for (0..6) |slot| {
         try t.hold(@intCast(slot), context);
         t.pool.leave(@intCast(slot), context);
@@ -410,6 +529,10 @@ test "a conversation whose index keys find no room is told from one without syst
     for (1..6) |slot| t.pool.enter(@intCast(slot));
     try std.testing.expectError(error.KvCacheDoesNotFit, t.hold(7, context));
     try std.testing.expect(t.pool.keysFill(7));
+    // It waits for one of them instead, whatever the system has.
+    t.pool.take(7);
+    try std.testing.expectEqual(@as(?u64, null), t.pool.hostNeed(7, context, &.{ 1, 2, 3, 4, 5, 6 }));
+    try std.testing.expect(t.pool.hostNeed(7, context, &.{ 1, 2, 3 }) != null);
 }
 
 test "eight conversations of a whole context have their index keys on the device" {
@@ -417,9 +540,9 @@ test "eight conversations of a whole context have their index keys on the device
     var bufs = testBufs(8, context);
     var slots: [8]PagedRows = undefined;
     var used: [8]u32 = undefined;
-    var live: [8]bool = undefined;
+    var use: [8]Use = undefined;
     var left: [8]u64 = undefined;
-    var t = Trial{ .pool = testPool(&slots, &bufs, context, 32768, &used, &live, &left) };
+    var t = Trial{ .pool = testPool(&slots, &bufs, context, 32768, &used, &use, &left) };
     for (0..8) |slot| try t.hold(@intCast(slot), context);
     for (&slots) |*p| try std.testing.expectEqual(@as(u32, context), p.rows);
     // Their keys: 11 layers of 16 MiB pooled and 16 MiB raw each, 2.75 GiB.

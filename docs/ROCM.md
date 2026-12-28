@@ -312,7 +312,8 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   of the available system memory free, so a host with less than 13.4 GiB available
   starts with a shorter one, and the log names the size. Below about 6.5 GiB it is
   393,216 tokens, all on the card. When a conversation grows past 262,144 tokens
-  and less than 4 GiB would stay free, the request gets HTTP 503.
+  and less than 4 GiB would stay free, the request waits for others that run, and
+  with none running gets HTTP 503 (in 0.7.0 it gets that at once).
 - **Another window.** `-c 393216` keeps the whole cache on the card: a reply behind
   a 393,000-token prompt then decodes about 4% faster. `-c 524288` fits the R9700
   that way too. An explicit `-c` is not lowered: the server does not start if the
