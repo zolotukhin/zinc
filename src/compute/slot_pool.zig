@@ -163,7 +163,8 @@ pub const SlotPool = struct {
 
     /// The system memory it takes for `slot` to have memory for `rows` positions
     /// while the conversations in the slots `beside` keep theirs and grow by a
-    /// step each, or null where the device has no room for the index keys. None
+    /// step each, or null where the device has no room for the index keys. A
+    /// prompt among those has memory for all of its text since it began. None
     /// beyond what `slot` has where its request runs already, or nobody is
     /// beside it: then it has its memory, or is too long.
     pub fn hostNeed(self: *const SlotPool, slot: u32, rows: u32, beside: []const u32) ?u64 {

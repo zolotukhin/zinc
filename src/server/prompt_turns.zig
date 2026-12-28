@@ -71,10 +71,10 @@ pub const Turns = struct {
         const next = best orelse return null;
         if (next.room == .now) return next;
         // No other begins before it. Those that have go on, as it may wait for
-        // the memory of one of them.
+        // the memory of one of them. They have theirs, so there is always room.
         best = null;
         for (waiting) |w| {
-            if (w.begun and (best == null or self.before(w, best.?, now))) best = w;
+            if (w.begun and w.room == .now and (best == null or self.before(w, best.?, now))) best = w;
         }
         return best;
     }

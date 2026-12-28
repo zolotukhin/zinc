@@ -982,7 +982,10 @@ pub const ServeEngine = struct {
 
         pub fn mayRunAhead(self: *SlotPassHost, slots: []const u32, live: []const bool) bool {
             const e = self.engine;
-            const due = self.promptDue(); // which takes the lock itself
+            // Before this locks the mutex, since nextPrompt does so itself
+            // (requestPictures, requestCancelled). All else that it reads and
+            // notes is the worker's own, and passes run on the worker's thread.
+            const due = self.promptDue();
             var rows: [slot_pipeline.max_rows]slot_pipeline.RowState = undefined;
             e.mutex.lock();
             defer e.mutex.unlock();
