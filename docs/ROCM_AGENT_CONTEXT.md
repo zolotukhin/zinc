@@ -168,6 +168,10 @@ same way: their next turns started after 0.62 and 0.31 seconds, against 76.7 and
 39.7 when they are read in full. The default budget holds both on that machine,
 which has 91 GiB of memory.
 
+On a server with eight request slots, twelve chats of about 40,000 tokens took turns
+(2026-12-27), so that each had lost its slot by its second turn. The first token of
+that turn came after 0.2 seconds, and after 3.7 in 0.7.0.
+
 Qwen 3.8 27B with its NextN block and Inkling 2 Mini, each at its default of
 262,144 tokens, on the same day. Their replies were also the ones of a full read:
 
