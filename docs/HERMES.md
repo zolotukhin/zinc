@@ -23,23 +23,21 @@ zinc serve --model-id qwen35-9b-q4k-m -c 65536 --parallel 1 --port 9090
 
 On a 32 GB R9700 with the HIP archive, ZINC's main model
 [Qwen4 35B-A3B](ROCM.md#qwen4-35b-a3b) defaults to 1,048,576 tokens (393,216
-up to 0.6.0) on one slot, which meets the Hermes floor without `-c`.
+up to 0.6.0), which meets the Hermes floor without `-c`.
 
 ```bash
 zinc model pull qwen4-35b-a3b-q4k-m
-zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 1 --port 9090
+zinc serve --model-id qwen4-35b-a3b-q4k-m --port 9090
 ```
 
-For one Hermes session, keep `--parallel 1`: that one slot has the whole
-context, drafts and samples at the request's temperature. For up to eight
-sessions on one card, serve as many slots. Each takes up to 262,144 tokens
-(in 0.5.1, four slots had 65,536 each, and more had less than the floor):
+After 0.7.0 this serves up to eight sessions at once, each with that context. Up to
+0.7.0 it serves one, and more sessions need as many slots:
 
 ```bash
-zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 4 --port 9090
+zinc serve --model-id qwen4-35b-a3b-q4k-m --parallel 8 -c 1048576 --port 9090
 ```
 
-The four slots decode and draft together, each session at its own sampling
+The slots decode and draft together, each session at its own sampling
 settings. Each slot keeps its session's conversation between turns, so a
 turn prefills only what it adds. On the R9700, four conversations of 46,000
 to 51,000 tokens are read one after the other in 21 s, and their next turns

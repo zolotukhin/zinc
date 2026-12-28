@@ -64,7 +64,7 @@ zinc --check
 ```bash
 # 32 GB card, such as the Radeon AI PRO R9700
 zinc model pull qwen4-35b-a3b-q4k-m
-zinc chat --model-id qwen4-35b-a3b-q4k-m --parallel 1
+zinc chat --model-id qwen4-35b-a3b-q4k-m
 
 # 16 GB card, such as the Radeon RX 9070 XT
 zinc model pull inkling-2-mini-q4-0
@@ -242,15 +242,17 @@ it (41 after the longest), measured on 2026-12-27 with `main` at `adc4dcf1`:
 - **Recall:** three codes planted in the 1,015,125-token prompt were all found.
 - **Conversations that take turns** are kept: with a chat title in between, the next
   turn of a 371,440-token conversation begins after 0.16 seconds.
-- **Shorter contexts:** `-c 393216` keeps the whole cache on the card.
+- **Shorter contexts:** `--parallel 1 -c 393216` keeps the whole cache on the card.
 
 ### Several requests at once
 
-`--parallel 2` to `8` serves that many requests together. Each request gets the
-reply it would get alone: the same greedy tokens, and for a seeded sampled request
-the same draws. Each slot takes a conversation of up to 262,144 tokens, or up to
-1,048,576 with `-c`. The slots share GPU memory for 262,144 tokens, and what does
-not fit goes to system memory. Since 0.7.0 the block drafter guesses for all of them.
+A server takes up to eight requests at once. Up to 0.7.0 that needs
+`--parallel 8 -c 1048576`. Later versions do it by themselves on a 32 GB card, and
+`--parallel 1` to `8` chooses another number. Each request gets the reply it would
+get alone: the same greedy tokens, and for a seeded sampled request the same draws.
+Each slot takes a conversation of up to 1,048,576 tokens. The slots share GPU memory
+for 262,144 tokens, and what does not fit goes to system memory. Since 0.7.0 the
+block drafter guesses for all of them.
 
 Measured on 2026-12-27 with `main` at `c31cd863`: 512-token replies after 68- to
 73-token prompts. The total counts the tokens all clients received per second of
@@ -262,9 +264,9 @@ wall time while every request was decoding:
 |                4 |         535.6 |                530.4 |                134.0 |                471.9 |
 |                2 |         392.4 |                374.2 |                201.5 |                350.2 |
 
-Temperature 1 uses the default top-k of 64. One request alone on the default server
-decodes 256 tok/s greedy and 224 at temperature 1 (256-token replies, prompt
-included), so one user is better served by `--parallel 1`.
+Temperature 1 uses the default top-k of 64. One request alone decodes 256 tok/s greedy
+and 224 at temperature 1 (256-token replies, prompt included), as fast with eight
+slots as with one.
 
 A long prompt pauses every 0.3 to 0.5 seconds, so that the other requests go on.
 Each slot keeps its conversation, and a returning one prefills only its new turn

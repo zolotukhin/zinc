@@ -310,7 +310,7 @@ Caveats:
 1. Bench a clean node. Any other process on the GPU contaminates latency and throughput.
 2. `POST /v1/chat/completions` is an end-user latency benchmark, not a pure decode-throughput benchmark. The chat route applies templates and stop handling, so many prompts stop after only a handful of tokens.
 3. Use `POST /v1/completions` for sustained HTTP decode throughput.
-4. ROCm batches decode across requests, except Gemma MoE, Inkling and Qwen4, which run one slot. Vulkan and Metal servers serialize generation: with `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode. Report aggregate throughput and per-request latency separately.
+4. ROCm batches decode across requests, except Gemma MoE and Inkling, which run one slot, as Qwen4 does up to 0.7.0 without `--parallel`. Vulkan and Metal servers serialize generation: with `concurrency > 1`, aggregate throughput stays roughly flat while per-request latency grows because requests queue behind one active decode. Report aggregate throughput and per-request latency separately.
 
 Run the server and both HTTP benchmarks as one command on the node, after
 syncing your checkout there. The
