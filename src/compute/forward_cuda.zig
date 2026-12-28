@@ -6066,11 +6066,12 @@ pub const ForwardCuda = struct {
     fn nextSlotMove(self: *ForwardCuda, pool: *slot_pool.SlotPool, slot: u32, end: u32) !?slot_pool.Action {
         while (true) {
             const action = pool.next(slot, end, slotHostRoom()) catch |err| {
-                if (self.shrinkPrompts()) continue;
+                if (!pool.keysFill(slot) and self.shrinkPrompts()) continue;
                 return self.noSlotMemory(pool, slot, end, err);
             };
-            // Prompts set aside give way before a conversation that has a slot.
-            if (action) |a| if (a == .drop and self.shrinkPrompts()) continue;
+            // Prompts set aside give way before a conversation that has a slot,
+            // if it is system memory that lacks.
+            if (action) |a| if (a == .drop and !pool.keysFill(slot) and self.shrinkPrompts()) continue;
             return action;
         }
     }
@@ -6135,6 +6136,9 @@ pub const ForwardCuda = struct {
                 work.to_device += span.to - span.from;
             },
             .drop => |other| {
+                // Where the device has no room for its index keys, system memory
+                // may still keep all of it.
+                if (pool.keysFill(slot)) self.setAsidePrompt(other);
                 self.forgetSlot(pool, other);
                 self.shrinkSlot(other, 0);
                 work.dropped += 1;
