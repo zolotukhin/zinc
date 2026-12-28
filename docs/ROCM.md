@@ -434,7 +434,8 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   from a full prefill. A new conversation takes an empty slot, or else the one
   with the fewest tokens to read again. A slot nobody returns to counts for
   less with every conversation given up elsewhere, so a long one that is over
-  does not keep its slot for good. Four 52K to 56K-token conversations took 1.4 s for
+  does not keep its slot for good. The conversation that had the slot is set aside in
+  system memory and can come back into any slot (next point). Four 52K to 56K-token conversations took 1.4 s for
   their second turn together, against 33.9 s without the checkpoints
   (`ZINC_PROMPT_CACHE=0`).
   A long prompt does not hold up the other requests until it is read. While
@@ -462,14 +463,14 @@ for [pictures](#pictures) as `vision.gguf`. The download is 36.2 GB in all.
   reference `tools/validate_rocm_qwen4_slots.mjs` checks the pass against.
   Past 2,051 tokens the attention layers switch to QSA sparse attention,
   which has its own kernels for either KV cache.
-- **Conversations that take turns.** With one slot, a request that does not
-  continue the cached conversation (a title, a subagent, a second chat) no
-  longer costs it its cache. The rows the new request writes over are copied
-  to system memory, and back when the conversation goes on: on the R9700 one
-  of 371,621 tokens starts its next reply after 0.21 seconds, against 39.3
-  when it had to be read again. `ZINC_PROMPT_CACHE_MB` sets the memory this
-  may take (by default enough for two whole contexts and at least 8192, but
-  at most a quarter of what is available; `0` turns it off). See
+- **Conversations that take turns.** A request that does not continue a cached
+  conversation (a title, a subagent, a second chat) no longer costs it its
+  cache, on a server with one slot or, after 0.7.0, with several. The rows it
+  writes over are copied to system memory, and back when the conversation goes
+  on: on the R9700 one of 371,621 tokens starts its next reply after 0.21
+  seconds, against 39.3 when it had to be read again. `ZINC_PROMPT_CACHE_MB` sets
+  the memory this may take (by default enough for two whole contexts and at least
+  8192, but at most a quarter of what is available; `0` turns it off). See
   [Conversations that take turns](ROCM_AGENT_CONTEXT.md#conversations-that-take-turns),
   which also has Qwen 3.5-3.8, Inkling and Glimmer.
 - **Thinking.** `enable_thinking: true` sets the template's reasoning effort to

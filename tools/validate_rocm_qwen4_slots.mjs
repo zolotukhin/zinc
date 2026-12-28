@@ -38,6 +38,13 @@
 // slot server must reuse a checkpoint for every second turn and still answer
 // both turns as solo does, row for row. It runs solo and batched only.
 //
+// --conversations M runs M conversations, more than there are slots, that begin
+// with the same instructions. Second turns come when other conversations have
+// had the slots, and third turns come in pairs that go on from one
+// conversation at the same time. Each must find what the server read before
+// (checkReuse): its own turn in a slot or among the prompts set aside, a
+// neighbor's in another slot, or the instructions.
+//
 // --lengths a,b,... gives each prompt's length in tokens, about, instead of
 // the default set: for example prompts whose decode crosses a position where
 // a kernel changes path, or prompts long enough to pause between two chunks
@@ -108,10 +115,11 @@ export function parseArgs(argv) {
       '--lengths': 'lengths',
       '--context': 'context',
       '--device-tokens': 'deviceTokens',
+      '--conversations': 'conversations',
     }[argv[i]];
     if (!key || !argv[i + 1] || argv[i + 1].startsWith('--'))
       throw new Error(
-        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns --lengths A,B,... --context N --device-tokens N --sidecar FILE --vram-file FILE]',
+        'Use --model FILE --gpu DEVICE --output DIR [--zinc BIN --slots 2-8 --tokens N --kv-cache q8|f32 --fill|--turns|--conversations M --lengths A,B,... --context N --device-tokens N --sidecar FILE --vram-file FILE]',
       );
     opts[key] = argv[++i];
   }
@@ -119,7 +127,7 @@ export function parseArgs(argv) {
   opts.slots = Number(opts.slots);
   opts.tokens = Number(opts.tokens ?? (opts.lengths === undefined ? 32 : 512));
   if (opts.lengths !== undefined) opts.lengths = opts.lengths.split(',').map(Number);
-  for (const key of ['context', 'deviceTokens'])
+  for (const key of ['context', 'deviceTokens', 'conversations'])
     if (opts[key] !== undefined) opts[key] = Number(opts[key]);
   if (
     !opts.model ||
@@ -135,15 +143,22 @@ export function parseArgs(argv) {
     ![opts.context, opts.deviceTokens].every(
       (n) => n === undefined || (Number.isSafeInteger(n) && n >= 4096),
     ) ||
-    (opts.fill && opts.turns) ||
+    [opts.fill, opts.turns, opts.conversations !== undefined].filter(Boolean).length > 1 ||
+    (opts.conversations !== undefined &&
+      !(
+        Number.isSafeInteger(opts.conversations) &&
+        opts.conversations > opts.slots &&
+        opts.conversations <= 64
+      )) ||
     (opts.lengths !== undefined &&
       (opts.fill ||
         opts.turns ||
+        opts.conversations !== undefined ||
         opts.lengths.length !== opts.slots ||
         !opts.lengths.every((n) => Number.isSafeInteger(n) && n >= 30)))
   )
     throw new Error(
-      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 2048 tokens, a q8 or f32 cache, at most one of --fill, --turns and --lengths, one length of 30 or more per slot, and at least 4096 tokens for --context and --device-tokens are required',
+      'A model, GPU, fresh output directory, 2 to 8 slots, 2 to 2048 tokens, a q8 or f32 cache, at most one of --fill, --turns, --conversations (more than the slots, 64 at most) and --lengths, one length of 30 or more per slot, and at least 4096 tokens for --context and --device-tokens are required',
     );
   return opts;
 }
@@ -321,13 +336,56 @@ export function lengthPrompts(lengths) {
   );
 }
 
-/** A conversation's second turn: its first prompt, the reply, and a follow-up. */
-export function followUp(text, reply) {
+/**
+ * N conversations that begin with the same instructions of about 4,500 tokens
+ * and go on with 30 to 4,000 of their own, the last the longest.
+ */
+export function conversationPrompts(n) {
+  const rules = Array.from(
+    { length: 300 },
+    (_, i) => `Rule ${i + 1}: keep to the facts and be brief.`,
+  ).join(' ');
+  const topics = prompts(8).map((p) => p.split('.')[0].replace('Write a', 'a'));
+  return Array.from({ length: n }, (_, i) => [
+    { role: 'system', content: `You are a careful writer. ${rules}` },
+    {
+      role: 'user',
+      content: `Text ${i + 1}: write ${topics[i % topics.length]}.${' The weather was unremarkable that day.'.repeat(Math.round((440 * i) / (n - 1)))}`,
+    },
+  ]);
+}
+
+/** A conversation's next turn: what it said so far, the reply, and a follow-up. */
+export function followUp(said, reply, next = 'Now say that in one sentence.') {
   return [
-    { role: 'user', content: text },
+    ...(typeof said === 'string' ? [{ role: 'user', content: said }] : said),
     { role: 'assistant', content: reply ?? '' },
-    { role: 'user', content: 'Now say that in one sentence.' },
+    { role: 'user', content: next },
   ];
+}
+
+/** Tokens per chunk of a prompt; a checkpoint lies behind whole ones. */
+const chunkTokens = 2048;
+
+/** The tokens of a prompt that its checkpoint holds: whole chunks, 64 short of the end. */
+export const checkpointed = (tokens) =>
+  Math.max(0, Math.floor((tokens - 64) / chunkTokens)) * chunkTokens;
+
+/**
+ * Throws unless a server that runs `conversations` found what it had read.
+ * `turns` has a row { prompt, cached, after } for each reply, `after` the
+ * number of the one whose prompt it goes on from. First turns must find the
+ * instructions, two chunks, except the two that first read them.
+ */
+export function checkReuse(name, turns) {
+  const cold = turns.filter((t) => t.after === undefined && t.cached < 2 * chunkTokens).length;
+  if (cold > 2) throw new Error(`${name}: ${cold} conversations read the instructions themselves`);
+  turns.forEach((t, i) => {
+    if (t.after === undefined) return;
+    const want = checkpointed(turns[t.after].prompt);
+    if (t.cached < want)
+      throw new Error(`${name}: reply ${i} read ${want - t.cached} of ${want} tokens again`);
+  });
 }
 
 const reuseLine = /Reused (\d+)\/(\d+) prompt tokens/g;
@@ -358,6 +416,23 @@ const pauseLine = /(\d+) prompt tokens read, with (\d+) pauses for other request
 /** The prompts a server read with pauses, as [tokens, pauses] pairs. */
 export function parsePauses(text) {
   return [...text.matchAll(pauseLine)].map((m) => [+m[1], +m[2]]);
+}
+
+/**
+ * The third turns of the conversations `texts` after `replies` to the first
+ * two: every other conversation goes on in two ways at the same time.
+ */
+export function pairs(texts, replies) {
+  const n = texts.length;
+  const questions = ['Now say it in five words.', 'Now name its most important word.'];
+  return texts.flatMap((text, i) =>
+    i % 2 === 0
+      ? []
+      : questions.map((next) => ({
+          after: n + i,
+          messages: followUp(followUp(text, replies[i]), replies[n + i], next),
+        })),
+  );
 }
 
 function request(messages, tokens) {
@@ -391,9 +466,11 @@ export async function validate(opts) {
     ? fillPrompts(opts.slots, context)
     : opts.turns
       ? turnPrompts(opts.slots)
-      : opts.lengths
-        ? lengthPrompts(opts.lengths)
-        : prompts(opts.slots);
+      : opts.conversations
+        ? conversationPrompts(opts.conversations)
+        : opts.lengths
+          ? lengthPrompts(opts.lengths)
+          : prompts(opts.slots);
   const report = {
     model: path.basename(model),
     slots: opts.slots,
@@ -402,6 +479,7 @@ export async function validate(opts) {
     kv_cache: kv,
     fill: opts.fill,
     turns: opts.turns,
+    conversations: opts.conversations ?? null,
     tokens: opts.tokens,
     sidecar: Boolean(opts.sidecar),
     binary_sha256: hash(await readFile(binary)),
@@ -478,7 +556,7 @@ export async function validate(opts) {
     { mode: 'drafting', args: slotArgs, env: slotEnv },
   ].filter(
     (m) =>
-      !((opts.fill || opts.turns) && m.mode === 'serial') &&
+      !((opts.fill || opts.turns || opts.conversations) && m.mode === 'serial') &&
       (opts.sidecar || m.mode !== 'drafting'),
   );
   try {
@@ -557,10 +635,12 @@ export async function validate(opts) {
           }, 200);
         }
         const asked = [];
+        const cached = [];
         const drafts = [];
         const ask = (messages, i) =>
           call('/v1/chat/completions', request(messages, opts.tokens)).then((r) => {
             asked[i] = r.usage?.prompt_tokens ?? null;
+            cached[i] = r.usage?.prompt_tokens_details?.cached_tokens ?? null;
             drafts[i] = r.mtp ?? null;
             return r.choices?.[0]?.message?.content ?? null;
           });
@@ -568,15 +648,18 @@ export async function validate(opts) {
         const started = performance.now();
         if (mode === 'solo') {
           for (const [i, text] of texts.entries()) run.replies.push(await ask(text, i));
-          if (opts.turns)
+          if (opts.turns || opts.conversations)
             for (const [i, text] of texts.entries())
               run.replies.push(await ask(followUp(text, run.replies[i]), n + i));
+          if (opts.conversations)
+            for (const [k, t] of pairs(texts, run.replies).entries())
+              run.replies.push(await ask(t.messages, 2 * n + k));
         } else {
           const apart = mode === 'drafting' ? 150 : 0;
           run.replies = await Promise.all(
             texts.map((text, i) => sleep(i * apart).then(() => ask(text, i))),
           );
-          if (opts.turns) {
+          if (opts.turns || opts.conversations) {
             // Last conversation first, 100 ms apart, so admission order
             // differs from the first turn's.
             const second = [];
@@ -586,9 +669,16 @@ export async function validate(opts) {
             }
             run.replies.push(...(await Promise.all(second)));
           }
+          if (opts.conversations)
+            run.replies.push(
+              ...(await Promise.all(
+                pairs(texts, run.replies).map((t, k) => ask(t.messages, 2 * n + k)),
+              )),
+            );
         }
         run.seconds = Math.round(performance.now() - started) / 1000;
         run.prompt_tokens = asked;
+        run.cached_tokens = cached;
         run.mtp = drafts;
         console.log(`${mode}: ${run.replies.length} replies in ${run.seconds} s`);
       } finally {
@@ -608,7 +698,21 @@ export async function validate(opts) {
       if (!diagnostics.includes(`KV cache: ${kv},`))
         throw new Error(`${mode}: the server did not use the ${kv} KV cache`);
       run.reused = parseReuse(diagnostics);
-      if (opts.turns && mode === 'solo' && run.reused.length)
+      if (opts.conversations && mode !== 'solo')
+        checkReuse(
+          mode,
+          run.prompt_tokens.map((prompt, i) => ({
+            prompt,
+            cached: run.cached_tokens[i],
+            after:
+              i < texts.length
+                ? undefined
+                : i < 2 * texts.length
+                  ? i - texts.length
+                  : pairs(texts, run.replies)[i - 2 * texts.length].after,
+          })),
+        );
+      if ((opts.turns || opts.conversations) && mode === 'solo' && run.reused.length)
         throw new Error('solo: reused a prompt checkpoint with ZINC_PROMPT_CACHE=0');
       if (opts.turns && mode !== 'solo') {
         const reusedAll = run.reused.length === opts.slots && run.reused.every(([r]) => r > 0);
@@ -681,6 +785,7 @@ if (import.meta.main) {
         kv_cache: report.kv_cache,
         fill: report.fill,
         turns: report.turns,
+        conversations: report.conversations,
         reused: report.runs.map((run) => run.reused ?? []),
         pauses: report.runs.map((run) => run.pauses ?? []),
         seconds: report.runs.map((run) => run.seconds),

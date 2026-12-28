@@ -2,14 +2,18 @@ import { expect, test } from 'bun:test';
 import {
   checkDrafts,
   checkPasses,
+  checkpointed,
+  checkReuse,
   compareHashes,
   compareReplies,
+  conversationPrompts,
   fillPrompts,
   lengthPrompts,
   followUp,
   memoryFallbacks,
   weightCacheFull,
   paddingTokens,
+  pairs,
   parseArgs,
   parseHashes,
   parseMoves,
@@ -43,6 +47,11 @@ test('model-loading validator requires explicit inputs and 2 to 8 slots', () => 
   expect(parseArgs([...args, '--device-tokens', '32768']).deviceTokens).toBe(32768);
   expect(() => parseArgs([...args, '--context', '100'])).toThrow();
   expect(() => parseArgs([...args, '--fill', '--turns'])).toThrow();
+  expect(parseArgs([...args, '--conversations', '12']).conversations).toBe(12);
+  expect(() => parseArgs([...args, '--conversations', '4'])).toThrow();
+  expect(() => parseArgs([...args, '--conversations', '65'])).toThrow();
+  expect(() => parseArgs([...args, '--conversations', '12', '--turns'])).toThrow();
+  expect(() => parseArgs([...args, '--conversations', '12', '--lengths', '40,50,60,70'])).toThrow();
   expect(parseArgs([...args, '--slots', '2', '--lengths', '1960,70000']).lengths).toEqual([
     1960, 70000,
   ]);
@@ -242,4 +251,33 @@ test('rows the slot pool moved are read from its log lines', () => {
     ms: 141.5,
   });
   expect(parseMoves('').holds).toBe(0);
+});
+
+test('conversations begin alike and go on in different ways', () => {
+  const texts = conversationPrompts(12);
+  expect(new Set(texts.map((t) => t[0].content)).size).toBe(1);
+  expect(new Set(texts.map((t) => t[1].content)).size).toBe(12);
+  const replies = Array.from({ length: 24 }, (_, i) => `reply ${i}`);
+  const third = pairs(texts, replies);
+  expect(third).toHaveLength(12);
+  expect(third.map((t) => t.after)).toEqual([13, 13, 15, 15, 17, 17, 19, 19, 21, 21, 23, 23]);
+  expect(third[0].messages.slice(0, 5)).toEqual(third[1].messages.slice(0, 5));
+  expect(third[0].messages.map((m) => m.content).slice(2, 5)).toEqual([
+    'reply 1',
+    'Now say that in one sentence.',
+    'reply 13',
+  ]);
+  expect(third[0].messages).toHaveLength(6);
+  expect(third[0].messages[5]).not.toEqual(third[1].messages[5]);
+});
+
+test('every turn must find what the server read before it', () => {
+  expect([63, 2111, 2112, 8000].map(checkpointed)).toEqual([0, 0, 2048, 6144]);
+  const first = (cached: number) => ({ prompt: 5000, cached, after: undefined });
+  const good = [first(0), first(0), first(4096), { prompt: 5100, cached: 4096, after: 2 }];
+  expect(() => checkReuse('batched', good)).not.toThrow();
+  expect(() => checkReuse('batched', [...good, first(0)])).toThrow('3 conversations read');
+  expect(() => checkReuse('batched', [...good, { prompt: 5100, cached: 2048, after: 0 }])).toThrow(
+    'reply 4 read 2048 of 4096 tokens again',
+  );
 });

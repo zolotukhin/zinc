@@ -1,4 +1,4 @@
-//! System memory for the prompts that a one-slot ROCm server sets aside.
+//! System memory for the prompts that a ROCm server sets aside.
 //! @section Inference Runtime
 //!
 //! What the engines behind a PromptStore share: how much memory its prompts may
